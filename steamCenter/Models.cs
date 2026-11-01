@@ -20,6 +20,13 @@ namespace steamCenter
         public bool HasPassword { get; set; }
         public bool SkipPasswordPrompt { get; set; }
 
+        // Статус блокировок Steam. В базу НЕ пишется ([JsonIgnore]) — заполняется заново
+        // проверкой при каждом запуске, чтобы в файле не оседали устаревшие данные.
+        [JsonIgnore] public bool BanChecked { get; set; }
+        [JsonIgnore] public bool BanKnown { get; set; }
+        [JsonIgnore] public bool HasBan { get; set; }
+        [JsonIgnore] public string BanSummary { get; set; } = "";
+
         public string LastLoginFormatted
         {
             get

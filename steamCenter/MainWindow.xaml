@@ -153,6 +153,18 @@
                     Content="🔄 ОБНОВИТЬ"
                     Click="BtnRefresh_Click"
                     Margin="10,0,0,0"/>
+            <Button x:Name="BtnSteamApiKey"
+                    Style="{StaticResource SteamButton}"
+                    Background="#4CAF50"
+                    Content="🔑 API KEY"
+                    Click="BtnSteamApiKey_Click"
+                    Margin="10,0,0,0"/>
+            <Button x:Name="BtnCheckBans"
+                    Style="{StaticResource SteamButton}"
+                    Background="#E53935"
+                    Content="🚫 БАНЫ"
+                    Click="BtnCheckBans_Click"
+                    Margin="10,0,0,0"/>
         </StackPanel>
     </Grid>
 </Window>

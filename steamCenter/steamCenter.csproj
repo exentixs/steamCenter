@@ -2,13 +2,24 @@
 
 	<PropertyGroup>
 		<OutputType>WinExe</OutputType>
+		<!--
+		  Без суффикса версии Windows SDK: TPV 7.0 не запрашивает Windows SDK projection.
+		  Значение 10.0.18362.1 включало CsWinRT 3.0 (ревизия .1), а пакета
+		  Microsoft.Windows.SDK.NET.Ref.CsWinRT3.Windows в окружении нет → NETSDK1073.
+		  Проект WinRT API не использует (WPF, Registry, Process, HttpClient).
+		-->
 		<TargetFramework>net8.0-windows</TargetFramework>
 		<Nullable>enable</Nullable>
 		<UseWPF>true</UseWPF>
 		<UseWindowsForms>false</UseWindowsForms>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<RootNamespace>steamCenter</RootNamespace>
+		<ApplicationIcon>иконка.ico</ApplicationIcon>
 	</PropertyGroup>
+
+	<ItemGroup>
+	  <Content Include="иконка.ico" />
+	</ItemGroup>
 
 	<ItemGroup>
 		<PackageReference Include="Newtonsoft.Json" Version="13.0.3" />

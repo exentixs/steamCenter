@@ -10,6 +10,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Microsoft.Win32;
 using Newtonsoft.Json;
+using steamCenter.Services;
 
 namespace steamCenter
 {
@@ -17,10 +18,18 @@ namespace steamCenter
     {
         private LoggerService _logger;
         private CredentialService _credentials;
+        private readonly AppSettingsService _appSettings;
         private List<SteamAccount> _accounts = new List<SteamAccount>();
         private string _sourceId = "";
         private string _steamPath;
         private SteamAccount? _currentContextAccount;
+        private bool _bansCheckRunning;
+
+        private AccountAutoSyncService? _autoSync;
+        private bool _autoSyncInProgress;          // защита от наложения синков
+        private bool _initialLoadCompleted;        // до первичной загрузки не синкаем
+        private DateTime _lastSilentSyncUtc = DateTime.MinValue;
+        private static readonly TimeSpan SilentSyncThrottle = TimeSpan.FromSeconds(2);
 
         public MainWindow()
         {
@@ -29,8 +38,90 @@ namespace steamCenter
             _logger = new LoggerService();
             _steamPath = DetectSteamPath();
             _credentials = new CredentialService(_logger);
+            // Без этой строки _appSettings остаётся null и CheckBansAsync падает с NRE
+            // на первом же обращении к ключу при автопроверке старта.
+            _appSettings = new AppSettingsService(_logger);
 
-            Loaded += async (s, e) => await LoadAllData();
+            // Автоподхват аккаунтов, появившихся в Steam. Запуск — после первичной загрузки списка.
+            _autoSync = new AccountAutoSyncService(_steamPath, _logger);
+            _autoSync.NewLoginsDetected += OnNewLoginsDetected;
+
+            Loaded += async (s, e) =>
+            {
+                await LoadAllData();
+
+                // Каждый запуск приложения проверяем баны всех аккаунтов: без диалогов,
+                // без ключа/сети просто пишем в лог и продолжаем работать.
+                await CheckBansAsync(silent: true);
+            };
+        }
+
+        /// <summary>
+        /// Ввод/замена Steam Web API Key. Ключ хранится зашифрованным (AppSettingsService),
+        /// в открытом виде ни в коде, ни в файлах настроек не лежит.
+        /// </summary>
+        private async void BtnSteamApiKey_Click(object sender, RoutedEventArgs e)
+        {
+            var hasKey = !string.IsNullOrEmpty(_appSettings.GetSteamApiKey());
+
+            if (!hasKey)
+            {
+                // Ключа ещё нет — сразу открываем страницу его получения, чтобы не искать вручную.
+                // Запуск браузера не критичен: если он не откроется, ввод ключа должен работать всё равно.
+                try
+                {
+                    Process.Start(new ProcessStartInfo("https://steamcommunity.com/dev/apikey")
+                    {
+                        UseShellExecute = true
+                    });
+                    _logger.Info("Открыта страница получения Steam API Key");
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error("Не удалось открыть страницу получения Steam API Key", ex);
+                }
+            }
+
+            var dialog = new TextInputDialog(
+                hasKey
+                    ? "Steam Web API Key уже сохранён. Введите новый ключ для замены, пустое поле — удалить ключ"
+                    : "Введите Steam Web API Key — страница получения ключа открыта в браузере (steamcommunity.com/dev/apikey). Ключ хранится зашифрованным")
+            {
+                Owner = this
+            };
+
+            if (dialog.ShowDialog() != true)
+                return;
+
+            var key = dialog.InputText?.Trim() ?? "";
+
+            if (key.Length == 0)
+            {
+                if (!hasKey)
+                    return; // удалять нечего
+
+                _appSettings.SetSteamApiKey("");
+                _logger.Info("Steam Web API Key удалён пользователем");
+                MessageBox.Show("Steam Web API Key удалён. Проверка банов больше не выполняется.",
+                    "Steam API", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            // Ключ Steam — ровно 32 hex-символа; грубая проверка отсекает опечатки и вставку мусора.
+            if (!Regex.IsMatch(key, "^[0-9A-Fa-f]{32}$"))
+            {
+                MessageBox.Show("Неверный формат ключа: ожидается 32 шестнадцатеричных символа.",
+                    "Steam API", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            _appSettings.SetSteamApiKey(key);
+            _logger.Info("Steam Web API Key обновлён");
+            MessageBox.Show("Steam Web API Key сохранён.", "Steam API",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+
+            // Ключ появился/сменился — сразу проверяем баны, не дожидаясь перезапуска.
+            await CheckBansAsync(silent: true);
         }
 
         private string DetectSteamPath()
@@ -66,6 +157,7 @@ namespace steamCenter
             {
                 _credentials.Load();
                 await LoadSteamAccounts();
+                _autoSync?.Start(_accounts.Select(a => a.AccountName));
                 UpdateAccountsList();
                 _logger.Info("Данные успешно загружены");
             }
@@ -74,6 +166,10 @@ namespace steamCenter
                 _logger.Error("Ошибка загрузки данных", ex);
                 MessageBox.Show($"Ошибка загрузки данных: {ex.Message}", "Ошибка",
                                MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                _initialLoadCompleted = true;
             }
         }
 
@@ -397,6 +493,24 @@ namespace steamCenter
                     Text = "🔕 Уведомления отключены",
                     Foreground = (SolidColorBrush)FindResource("WarningOrange"),
                     FontSize = 9
+                });
+            }
+
+            // Бейдж блокировок: рисуем только после первой проверки, иначе карточка врала бы «чист».
+            if (account.BanChecked)
+            {
+                var banBrush = account.HasBan
+                    ? new SolidColorBrush(Color.FromRgb(229, 57, 53))
+                    : account.BanKnown
+                        ? (SolidColorBrush)FindResource("SuccessGreen")
+                        : (SolidColorBrush)FindResource("TextGray");
+
+                infoPanel.Children.Add(new TextBlock
+                {
+                    Text = account.BanKnown ? "🚫 " + account.BanSummary : "🚫 баны: нет данных",
+                    Foreground = banBrush,
+                    FontSize = 9,
+                    FontWeight = FontWeights.Bold
                 });
             }
 
@@ -770,6 +884,8 @@ namespace steamCenter
 
                 // 4. Обновляем VDF файл
                 StatusLabel.Text = "Обновление конфигурации Steam...";
+                // Собственная запись файла не должна вызывать автоподхват.
+                _autoSync?.SuppressFor(TimeSpan.FromSeconds(3));
                 UpdateLoginUsersVdf(accountName);
 
                 // 5. Устанавливаем AutoLoginUser в реестре
@@ -807,7 +923,13 @@ namespace steamCenter
 
         private async void OpenAddAccount()
         {
-            var dialog = new AddAccountDialog();
+            // Занятые логины: аккаунты приложения + всё, для чего уже сохранён пароль.
+            var reserved = _accounts.Select(a => a.AccountName)
+                                    .Concat(_credentials.GetAllLogins())
+                                    .Where(l => !string.IsNullOrWhiteSpace(l))
+                                    .ToList();
+
+            var dialog = new AddAccountDialog(reserved);
             dialog.Owner = this;
             if (dialog.ShowDialog() == true && dialog.ResultData != null)
             {
@@ -828,6 +950,191 @@ namespace steamCenter
                 {
                     MessageBox.Show("Аккаунт уже существует!", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
                 }
+            }
+        }
+
+        // ---- Автоподхват аккаунтов из loginusers.vdf ----
+
+        /// <summary>
+        /// Второй, дешёвый триггер автоподхвата: пользователь вернулся в приложение после логина в Steam.
+        /// </summary>
+        protected override void OnActivated(EventArgs e)
+        {
+            base.OnActivated(e);
+            _ = SyncAccountsFromVdfAsync(silent: true);
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            try
+            {
+                if (_autoSync != null)
+                {
+                    _autoSync.NewLoginsDetected -= OnNewLoginsDetected;
+                    _autoSync.Dispose();
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.Warning($"Остановка автоподхвата: {ex.Message}");
+            }
+
+            _autoSync = null;
+            base.OnClosed(e);
+        }
+
+        private void OnNewLoginsDetected(IReadOnlyList<string> logins)
+        {
+            _logger.Info($"Автоподхват: обнаружены новые аккаунты ({logins.Count}): {string.Join(", ", logins)}");
+            _ = SyncAccountsFromVdfAsync(silent: true);
+        }
+
+        /// <summary>
+        /// Перечитывает loginusers.vdf и вливает изменения в _accounts.
+        /// Fail-open: любая ошибка только логируется, список остаётся рабочим.
+        /// </summary>
+        private async Task SyncAccountsFromVdfAsync(bool silent)
+        {
+            if (_autoSync == null || _autoSyncInProgress || !_initialLoadCompleted)
+                return;
+
+            // Окно активируется часто — не читаем файл на каждое событие.
+            if (silent && DateTime.UtcNow - _lastSilentSyncUtc < SilentSyncThrottle)
+                return;
+
+            _autoSyncInProgress = true;
+            _lastSilentSyncUtc = DateTime.UtcNow;
+
+            try
+            {
+                // Файловые операции — только в пуле потоков, UI не блокируем.
+                var entries = await Task.Run(() => _autoSync.ReadEntries());
+                var changed = await ApplyVdfEntriesAsync(entries);
+
+                if (changed)
+                {
+                    // Порядок как в LoadSteamAccounts: избранное и свежий вход сверху.
+                    _accounts = _accounts.OrderByDescending(x => x.IsFavorite)
+                                         .ThenByDescending(x => x.LastLogin)
+                                         .ToList();
+                    UpdateAccountsList();
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Error("Ошибка автоподхвата аккаунтов из loginusers.vdf", ex);
+                if (!silent)
+                    MessageBox.Show($"Не удалось обновить список аккаунтов: {ex.Message}", "Ошибка",
+                                    MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            finally
+            {
+                _autoSyncInProgress = false;
+            }
+        }
+
+        /// <summary>
+        /// Вливает записи из loginusers.vdf в _accounts: совпадение по логину без учёта регистра.
+        /// Пользовательские данные (описание, email, пароль, избранное) не затираются.
+        /// </summary>
+        private async Task<bool> ApplyVdfEntriesAsync(IReadOnlyList<LoginUserEntry> entries)
+        {
+            bool changed = false;
+
+            foreach (var entry in entries)
+            {
+                if (string.IsNullOrWhiteSpace(entry.AccountName))
+                    continue;
+
+                var existing = _accounts.FirstOrDefault(a =>
+                    string.Equals(a.AccountName, entry.AccountName, StringComparison.OrdinalIgnoreCase));
+
+                if (existing == null)
+                {
+                    var account = new SteamAccount
+                    {
+                        AccountName = entry.AccountName,
+                        SteamId64 = entry.SteamId64,
+                        AccountId32 = ComputeAccountId32(entry.SteamId64),
+                        PersonaName = entry.PersonaName,
+                        Description = _credentials.GetDescription(entry.AccountName) ?? "",
+                        LastLogin = entry.LastLogin,
+                        HasPassword = !string.IsNullOrEmpty(_credentials.GetPassword(entry.AccountName)),
+                        SkipPasswordPrompt = _credentials.GetSkipPasswordPrompt(entry.AccountName)
+                    };
+
+                    _accounts.Add(account);
+                    changed = true;
+                    _logger.Info($"Автоподхват: добавлен аккаунт «{entry.AccountName}» (SteamID64={entry.SteamId64})");
+
+                    await TryFillAvatarAsync(account);   // аватар не критичен, ошибки глушатся внутри
+                }
+                else
+                {
+                    // Обновляем только пустые/устаревшие поля, чтобы не потерять данные пользователя.
+                    if (string.IsNullOrWhiteSpace(existing.SteamId64) && !string.IsNullOrWhiteSpace(entry.SteamId64))
+                    {
+                        existing.SteamId64 = entry.SteamId64;
+                        existing.AccountId32 = ComputeAccountId32(entry.SteamId64);
+                        changed = true;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(existing.AccountId32) && !string.IsNullOrWhiteSpace(existing.SteamId64))
+                    {
+                        existing.AccountId32 = ComputeAccountId32(existing.SteamId64);
+                        changed = true;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(existing.PersonaName) && !string.IsNullOrWhiteSpace(entry.PersonaName))
+                    {
+                        existing.PersonaName = entry.PersonaName;
+                        changed = true;
+                    }
+
+                    if (entry.LastLogin > existing.LastLogin)
+                    {
+                        existing.LastLogin = entry.LastLogin;
+                        changed = true;
+                    }
+
+                    if (existing.Avatar == null && string.IsNullOrWhiteSpace(existing.AvatarPath)
+                        && !string.IsNullOrWhiteSpace(existing.SteamId64))
+                        await TryFillAvatarAsync(existing);
+                }
+            }
+
+            return changed;
+        }
+
+        /// <summary>SteamID64 → AccountId32 (локальный хелпер, чтобы не менять LoadSteamAccounts).</summary>
+        private static string ComputeAccountId32(string steamId64)
+        {
+            const ulong steamId64Base = 76561197960265728UL;
+            return ulong.TryParse(steamId64, out var id64) && id64 > steamId64Base
+                ? (id64 - steamId64Base).ToString()
+                : "";
+        }
+
+        /// <summary>Догружает аватар существующим DownloadAvatar; ошибки только логируются.</summary>
+        private async Task TryFillAvatarAsync(SteamAccount account)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(account.SteamId64))
+                    return;
+
+                var path = await DownloadAvatar(account.SteamId64);
+                if (string.IsNullOrWhiteSpace(path))
+                    return;
+
+                account.AvatarPath = path;
+
+                try { account.Avatar = new BitmapImage(new Uri(path)); }
+                catch { }
+            }
+            catch (Exception ex)
+            {
+                _logger.Warning($"Автоподхват: аватар для {account.AccountName} не загружен: {ex.Message}");
             }
         }
 
@@ -1024,6 +1331,88 @@ namespace steamCenter
             var notification = new NotificationWindow(message, this);
             notification.Show();
         }
+
+        /// <summary>
+        /// Проверка VAC / Game / Community блокировок для всех аккаунтов со SteamID64.
+        /// silent = true — без диалогов (автозапуск), все проблемы только в лог.
+        /// </summary>
+        private async Task CheckBansAsync(bool silent)
+        {
+            if (_bansCheckRunning)
+                return;
+
+            var apiKey = _appSettings.GetSteamApiKey();
+            if (string.IsNullOrEmpty(apiKey))
+            {
+                _logger.Warning("Проверка банов пропущена: Steam Web API Key не задан");
+                if (!silent)
+                    MessageBox.Show("Сначала задайте Steam Web API Key — кнопка «API KEY» внизу окна.",
+                        "Steam API", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            var targets = _accounts.Where(a => !string.IsNullOrWhiteSpace(a.SteamId64)).ToList();
+            if (targets.Count == 0)
+            {
+                _logger.Info("Проверка банов пропущена: нет аккаунтов со SteamID64");
+                if (!silent)
+                    MessageBox.Show("Нет аккаунтов со SteamID64 для проверки.",
+                        "Steam API", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            _bansCheckRunning = true;
+            BtnCheckBans.IsEnabled = false;
+            var originalContent = BtnCheckBans.Content;
+            BtnCheckBans.Content = "⏳ ПРОВЕРКА";
+            StatusLabel.Text = " | Проверка банов...";
+
+            try
+            {
+                var checker = new SteamBanChecker(apiKey, _logger);
+                var bans = await checker.GetPlayerBansAsync(targets.Select(a => a.SteamId64));
+
+                int banned = 0;
+                foreach (var account in targets)
+                {
+                    account.BanChecked = true;
+
+                    if (bans.TryGetValue(account.SteamId64, out var status))
+                    {
+                        account.BanKnown = true;
+                        account.HasBan = status.IsBanned;
+                        account.BanSummary = status.Summary;
+                        if (status.IsBanned) banned++;
+                    }
+                    else
+                    {
+                        // API молча не возвращает несуществующие/недоступные ID.
+                        account.BanKnown = false;
+                        account.HasBan = false;
+                        account.BanSummary = "";
+                    }
+                }
+
+                _logger.Info($"Проверка банов завершена: забанено {banned} из {targets.Count}");
+            }
+            catch (Exception ex)
+            {
+                // Проверка банов не должна ломать приложение — только лог и (для кнопки) уведомление.
+                _logger.Error("Ошибка проверки банов", ex);
+                if (!silent)
+                    MessageBox.Show($"Не удалось проверить баны: {ex.Message}", "Steam API",
+                        MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            finally
+            {
+                _bansCheckRunning = false;
+                BtnCheckBans.Content = originalContent ?? "🚫 БАНЫ";
+                BtnCheckBans.IsEnabled = true;
+                UpdateAccountsList(); // заодно вернёт StatusLabel к источнику конфига
+            }
+        }
+
+        private async void BtnCheckBans_Click(object sender, RoutedEventArgs e) => await CheckBansAsync(silent: false);
 
         private void BtnNewAccount_Click(object sender, RoutedEventArgs e) => OpenAddAccount();
         private void BtnOpenDatabase_Click(object sender, RoutedEventArgs e) => OpenDatabase();

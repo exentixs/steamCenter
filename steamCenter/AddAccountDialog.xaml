@@ -27,19 +27,51 @@
                    Foreground="White"
                    Grid.Row="0"
                    Margin="0,0,0,2"/>
-        <TextBox x:Name="LoginBox"
-                 Grid.Row="1"
-                 Height="25"
-                 Margin="0,0,0,10"/>
+        <Grid Grid.Row="1" Margin="0,0,0,10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBox x:Name="LoginBox"
+                     Grid.Column="0"
+                     Height="25"/>
+            <Button x:Name="GenerateBtn"
+                    Grid.Column="1"
+                    Content="🎲 Сгенерировать"
+                    Height="25"
+                    MinWidth="135"
+                    Margin="8,0,0,0"
+                    Background="#2196F3"
+                    Foreground="White"
+                    ToolTip="Сгенерировать уникальные логин и пароль"
+                    Click="GenerateBtn_Click"/>
+        </Grid>
         
         <TextBlock Text="Пароль Steam:"
                    Foreground="White"
                    Grid.Row="2"
                    Margin="0,0,0,2"/>
-        <PasswordBox x:Name="PasswordBox"
-                     Grid.Row="3"
+        <Grid Grid.Row="3" Margin="0,0,0,10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <PasswordBox x:Name="PasswordBox"
+                         Grid.Column="0"
+                         Height="25"/>
+            <TextBox x:Name="PasswordPlainBox"
+                     Grid.Column="0"
                      Height="25"
-                     Margin="0,0,0,10"/>
+                     Visibility="Collapsed"/>
+            <ToggleButton x:Name="ShowPasswordToggle"
+                          Grid.Column="1"
+                          Content="Показать"
+                          Height="25"
+                          MinWidth="90"
+                          Margin="8,0,0,0"
+                          Background="#2A475E"
+                          Foreground="White"/>
+        </Grid>
         
         <TextBlock Text="Email:"
                    Foreground="White"
