@@ -28,6 +28,15 @@ namespace steamCenter.Services
             true when NumberOfGameBans > 0 => $"{NumberOfGameBans} game ban(s)",
             _ => "Community ban"
         };
+
+        /// <summary>Подробности блокировок для всплывающей подсказки.</summary>
+        public string DetailsTooltip => !IsBanned && string.Equals(EconomyBan, "none", StringComparison.OrdinalIgnoreCase)
+            ? "VAC, Game и Community блокировки отсутствуют"
+            : $"VAC: {(VacBanned ? $"да ({NumberOfVacBans})" : "нет")} | " +
+              $"Game bans: {NumberOfGameBans} | " +
+              $"Community: {(CommunityBanned ? "да" : "нет")} | " +
+              $"Trade/Economy: {EconomyBan}" +
+              (DaysSinceLastBan > 0 ? $" | Дней с последнего бана: {DaysSinceLastBan}" : "");
     }
 
     // ---- DTO для десериализации ответа GetPlayerBans ----

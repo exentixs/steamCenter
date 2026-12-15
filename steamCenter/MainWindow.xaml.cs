@@ -8,6 +8,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using Newtonsoft.Json;
 using steamCenter.Services;
@@ -19,11 +20,17 @@ namespace steamCenter
         private LoggerService _logger;
         private CredentialService _credentials;
         private readonly AppSettingsService _appSettings;
+        private readonly AccountGroupsService _groupsService;
         private List<SteamAccount> _accounts = new List<SteamAccount>();
         private string _sourceId = "";
         private string _steamPath;
         private SteamAccount? _currentContextAccount;
         private bool _bansCheckRunning;
+
+        private const string GroupFilterAll = "__ALL__";
+        private const string GroupFilterNone = "__NONE__";
+        private string _selectedGroupFilter = GroupFilterAll;
+        private readonly DispatcherTimer _accountTimersClock;
 
         private AccountAutoSyncService? _autoSync;
         private bool _autoSyncInProgress;          // защита от наложения синков
@@ -31,34 +38,46 @@ namespace steamCenter
         private DateTime _lastSilentSyncUtc = DateTime.MinValue;
         private static readonly TimeSpan SilentSyncThrottle = TimeSpan.FromSeconds(2);
 
+        // Команды для горячих клавиш из MainWindow.xaml (Ctrl+F, F5, Ctrl+N, Ctrl+,)
+        public ICommand FocusSearchCommand { get; }
+        public ICommand RefreshCommand { get; }
+        public ICommand NewAccountCommand { get; }
+        public ICommand OpenSettingsCommand { get; }
+
         public MainWindow()
         {
+            FocusSearchCommand = new RelayCommand(() =>
+            {
+                SearchBox?.Focus();
+                SearchBox?.SelectAll();
+            });
+            RefreshCommand = new RelayCommand(RefreshList);
+            NewAccountCommand = new RelayCommand(OpenAddAccount);
+            OpenSettingsCommand = new RelayCommand(OpenSettings);
+
             InitializeComponent();
 
             _logger = new LoggerService();
             _steamPath = DetectSteamPath();
             _credentials = new CredentialService(_logger);
-            // Без этой строки _appSettings остаётся null и CheckBansAsync падает с NRE
-            // на первом же обращении к ключу при автопроверке старта.
             _appSettings = new AppSettingsService(_logger);
+            _groupsService = new AccountGroupsService(_logger);
 
-            // Автоподхват аккаунтов, появившихся в Steam. Запуск — после первичной загрузки списка.
+            _accountTimersClock = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            _accountTimersClock.Tick += AccountTimersClock_Tick;
+
             _autoSync = new AccountAutoSyncService(_steamPath, _logger);
             _autoSync.NewLoginsDetected += OnNewLoginsDetected;
 
             Loaded += async (s, e) =>
             {
                 await LoadAllData();
-
-                // Каждый запуск приложения проверяем баны всех аккаунтов: без диалогов,
-                // без ключа/сети просто пишем в лог и продолжаем работать.
                 await CheckBansAsync(silent: true);
             };
         }
 
         /// <summary>
-        /// Ввод/замена Steam Web API Key. Ключ хранится зашифрованным (AppSettingsService),
-        /// в открытом виде ни в коде, ни в файлах настроек не лежит.
+        /// Ввод/замена Steam Web API Key.
         /// </summary>
         private async void BtnSteamApiKey_Click(object sender, RoutedEventArgs e)
         {
@@ -66,8 +85,6 @@ namespace steamCenter
 
             if (!hasKey)
             {
-                // Ключа ещё нет — сразу открываем страницу его получения, чтобы не искать вручную.
-                // Запуск браузера не критичен: если он не откроется, ввод ключа должен работать всё равно.
                 try
                 {
                     Process.Start(new ProcessStartInfo("https://steamcommunity.com/dev/apikey")
@@ -98,7 +115,7 @@ namespace steamCenter
             if (key.Length == 0)
             {
                 if (!hasKey)
-                    return; // удалять нечего
+                    return;
 
                 _appSettings.SetSteamApiKey("");
                 _logger.Info("Steam Web API Key удалён пользователем");
@@ -107,7 +124,6 @@ namespace steamCenter
                 return;
             }
 
-            // Ключ Steam — ровно 32 hex-символа; грубая проверка отсекает опечатки и вставку мусора.
             if (!Regex.IsMatch(key, "^[0-9A-Fa-f]{32}$"))
             {
                 MessageBox.Show("Неверный формат ключа: ожидается 32 шестнадцатеричных символа.",
@@ -120,7 +136,6 @@ namespace steamCenter
             MessageBox.Show("Steam Web API Key сохранён.", "Steam API",
                 MessageBoxButton.OK, MessageBoxImage.Information);
 
-            // Ключ появился/сменился — сразу проверяем баны, не дожидаясь перезапуска.
             await CheckBansAsync(silent: true);
         }
 
@@ -156,9 +171,14 @@ namespace steamCenter
             try
             {
                 _credentials.Load();
+                _groupsService.Load();
                 await LoadSteamAccounts();
+                SyncAllAccountsGroupsAndTimers();
+                ProcessExpiredTimers();
                 _autoSync?.Start(_accounts.Select(a => a.AccountName));
+                RebuildGroupFilterChips();
                 UpdateAccountsList();
+                EnsureTimerClockState();
                 _logger.Info("Данные успешно загружены");
             }
             catch (Exception ex)
@@ -227,7 +247,6 @@ namespace steamCenter
                 string content = File.ReadAllText(vdfPath, Encoding.UTF8);
                 _logger.Info($"Файл loginusers.vdf загружен, размер: {content.Length} байт");
 
-                // Парсим через регулярные выражения для надежности
                 var accountMatches = Regex.Matches(content, @"(""\d{17}"")\s*\{([^}]+)\}", RegexOptions.Singleline);
                 _logger.Info($"Найдено блоков аккаунтов: {accountMatches.Count}");
 
@@ -241,17 +260,14 @@ namespace steamCenter
                         string steamId = match.Groups[1].Value.Trim('"');
                         string blockContent = match.Groups[2].Value;
 
-                        // Извлекаем AccountName
                         var nameMatch = Regex.Match(blockContent, @"""AccountName""\s*""([^""]+)""", RegexOptions.IgnoreCase);
                         if (!nameMatch.Success) continue;
 
                         string accountName = nameMatch.Groups[1].Value;
 
-                        // Извлекаем PersonaName
                         var personaMatch = Regex.Match(blockContent, @"""PersonaName""\s*""([^""]+)""", RegexOptions.IgnoreCase);
                         string personaName = personaMatch.Success ? personaMatch.Groups[1].Value : accountName;
 
-                        // Извлекаем Timestamp
                         DateTime lastLogin = DateTime.MinValue;
                         var timestampMatch = Regex.Match(blockContent, @"""Timestamp""\s*""([^""]+)""", RegexOptions.IgnoreCase);
                         if (timestampMatch.Success && long.TryParse(timestampMatch.Groups[1].Value, out long timestamp) && timestamp > 0)
@@ -275,7 +291,7 @@ namespace steamCenter
                         _accounts.Add(new SteamAccount
                         {
                             AccountName = accountName,
-                            AccountId32 = steamId,
+                            AccountId32 = ComputeAccountId32(steamId),
                             SteamId64 = steamId,
                             PersonaName = personaName,
                             Description = description,
@@ -362,220 +378,180 @@ namespace steamCenter
 
         private void UpdateAccountsList()
         {
-            AccountsPanel.Children.Clear();
+            if (AccountsListBox == null) return;
 
-            foreach (var account in _accounts)
+            IEnumerable<SteamAccount> query = _accounts;
+
+            // Поиск по нику, логину, заметке или группе
+            var search = SearchBox?.Text?.Trim();
+            if (!string.IsNullOrEmpty(search))
             {
-                var widget = CreateAccountWidget(account);
-                AccountsPanel.Children.Add(widget);
+                query = query.Where(a =>
+                    (a.PersonaName?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                    (a.AccountName?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                    (a.Description?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                    (a.GroupName?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false));
             }
 
-            StatusLabel.Text = string.IsNullOrEmpty(_sourceId) ? " | Конфиг не выбран" : $" | Источник: {_sourceId}";
+            // Фильтр по группе
+            if (_selectedGroupFilter == GroupFilterNone)
+                query = query.Where(a => string.IsNullOrEmpty(a.GroupId));
+            else if (_selectedGroupFilter != GroupFilterAll)
+                query = query.Where(a => string.Equals(a.GroupId, _selectedGroupFilter, StringComparison.OrdinalIgnoreCase));
+
+            // Фильтры
+            if (FilterFavRadio?.IsChecked == true)
+                query = query.Where(a => a.IsFavorite);
+            else if (FilterPwdRadio?.IsChecked == true)
+                query = query.Where(a => a.HasPassword);
+            else if (FilterBanRadio?.IsChecked == true)
+                query = query.Where(a => a.HasBan);
+
+            // Сортировка
+            query = (SortCombo?.SelectedIndex ?? 0) switch
+            {
+                1 => query.OrderByDescending(a => a.LastLogin),
+                2 => query.OrderBy(a => a.PersonaName, StringComparer.OrdinalIgnoreCase),
+                _ => query.OrderByDescending(a => a.IsFavorite).ThenByDescending(a => a.LastLogin)
+            };
+
+            var filtered = query.ToList();
+            AccountsListBox.ItemsSource = null;
+            AccountsListBox.ItemsSource = filtered;
+
+            if (EmptyStatePanel != null)
+                EmptyStatePanel.Visibility = filtered.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+            if (StatsLabel != null)
+                StatsLabel.Text = $"Показано: {filtered.Count} из {_accounts.Count}";
+
+            if (SourcePill != null && SourcePillText != null)
+            {
+                bool hasSource = !string.IsNullOrEmpty(_sourceId);
+                SourcePill.Visibility = hasSource ? Visibility.Visible : Visibility.Collapsed;
+                SourcePillText.Text = hasSource ? $"Источник: {_sourceId}" : "Источник: —";
+            }
         }
 
-        private FrameworkElement CreateAccountWidget(SteamAccount account)
+        // ---- Обработчики UI из MainWindow.xaml ----
+
+        private void BtnClearSource_Click(object sender, RoutedEventArgs e)
         {
-            var border = new Border
+            _sourceId = "";
+            UpdateAccountsList();
+            ShowNotification("Источник конфигов сброшен");
+        }
+
+        private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            bool hasText = !string.IsNullOrEmpty(SearchBox.Text);
+            if (SearchPlaceholder != null)
+                SearchPlaceholder.Visibility = hasText ? Visibility.Collapsed : Visibility.Visible;
+            if (ClearSearchBtn != null)
+                ClearSearchBtn.Visibility = hasText ? Visibility.Visible : Visibility.Collapsed;
+
+            UpdateAccountsList();
+        }
+
+        private void SearchBox_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Escape)
+                SearchBox.Clear();
+        }
+
+        private void ClearSearchBtn_Click(object sender, RoutedEventArgs e)
+        {
+            SearchBox.Clear();
+            SearchBox.Focus();
+        }
+
+        private void FilterRadio_Checked(object sender, RoutedEventArgs e) => UpdateAccountsList();
+
+        private void SortCombo_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdateAccountsList();
+
+        private void ResetFilters_Click(object sender, RoutedEventArgs e)
+        {
+            SearchBox.Clear();
+            FilterAllRadio.IsChecked = true;
+            SortCombo.SelectedIndex = 0;
+            _selectedGroupFilter = GroupFilterAll;
+            RebuildGroupFilterChips();
+            UpdateAccountsList();
+        }
+
+        private void CardBorder_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (sender is FrameworkElement fe && fe.DataContext is SteamAccount acc)
             {
-                Style = (Style)FindResource("AccountCard"),
-                Tag = account
-            };
-
-            var grid = new Grid();
-            border.Child = grid;
-
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            if (account.IsFavorite)
-            {
-                var starLabel = new TextBlock
-                {
-                    Text = "★",
-                    Foreground = Brushes.Gold,
-                    FontSize = 26,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(5, 0, 10, 0)
-                };
-                Grid.SetColumn(starLabel, 0);
-                grid.Children.Add(starLabel);
-            }
-
-            var avatarBorder = new Border
-            {
-                Width = 55,
-                Height = 55,
-                CornerRadius = new CornerRadius(27.5),
-                Margin = new Thickness(5),
-                Background = new SolidColorBrush(Color.FromRgb(61, 90, 112))
-            };
-
-            if (account.Avatar != null)
-            {
-                var avatarImg = new Image
-                {
-                    Source = account.Avatar,
-                    Stretch = Stretch.UniformToFill
-                };
-                avatarBorder.Child = avatarImg;
-            }
-            else
-            {
-                var defaultAvatar = new TextBlock
-                {
-                    Text = "👤",
-                    Foreground = new SolidColorBrush(Color.FromRgb(61, 90, 112)),
-                    FontSize = 30,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                avatarBorder.Child = defaultAvatar;
-            }
-            Grid.SetColumn(avatarBorder, 1);
-            grid.Children.Add(avatarBorder);
-
-            var infoPanel = new StackPanel
-            {
-                Margin = new Thickness(10, 5, 10, 5),
-                VerticalAlignment = VerticalAlignment.Center
-            };
-
-            infoPanel.Children.Add(new TextBlock
-            {
-                Text = account.PersonaName,
-                Foreground = Brushes.White,
-                FontSize = 14,
-                FontWeight = FontWeights.Bold
-            });
-
-            infoPanel.Children.Add(new TextBlock
-            {
-                Text = account.AccountName,
-                Foreground = (SolidColorBrush)FindResource("SteamBlue"),
-                FontSize = 10
-            });
-
-            if (!string.IsNullOrEmpty(account.Description))
-            {
-                infoPanel.Children.Add(new TextBlock
-                {
-                    Text = account.Description,
-                    Foreground = Brushes.Gold,
-                    FontSize = 10,
-                    FontStyle = FontStyles.Italic
-                });
-            }
-
-            infoPanel.Children.Add(new TextBlock
-            {
-                Text = account.LastLoginFormatted,
-                Foreground = (SolidColorBrush)FindResource("TextGray"),
-                FontSize = 9
-            });
-
-            if (account.HasPassword)
-            {
-                infoPanel.Children.Add(new TextBlock
-                {
-                    Text = "✓ Пароль сохранен",
-                    Foreground = (SolidColorBrush)FindResource("SuccessGreen"),
-                    FontSize = 9
-                });
-            }
-
-            if (account.SkipPasswordPrompt)
-            {
-                infoPanel.Children.Add(new TextBlock
-                {
-                    Text = "🔕 Уведомления отключены",
-                    Foreground = (SolidColorBrush)FindResource("WarningOrange"),
-                    FontSize = 9
-                });
-            }
-
-            // Бейдж блокировок: рисуем только после первой проверки, иначе карточка врала бы «чист».
-            if (account.BanChecked)
-            {
-                var banBrush = account.HasBan
-                    ? new SolidColorBrush(Color.FromRgb(229, 57, 53))
-                    : account.BanKnown
-                        ? (SolidColorBrush)FindResource("SuccessGreen")
-                        : (SolidColorBrush)FindResource("TextGray");
-
-                infoPanel.Children.Add(new TextBlock
-                {
-                    Text = account.BanKnown ? "🚫 " + account.BanSummary : "🚫 баны: нет данных",
-                    Foreground = banBrush,
-                    FontSize = 9,
-                    FontWeight = FontWeights.Bold
-                });
-            }
-
-            Grid.SetColumn(infoPanel, 2);
-            grid.Children.Add(infoPanel);
-
-            var configPanel = new StackPanel
-            {
-                Margin = new Thickness(5),
-                VerticalAlignment = VerticalAlignment.Center
-            };
-
-            var takeBtn = new Button
-            {
-                Content = "ВЗЯТЬ КОНФИГИ",
-                Style = (Style)FindResource("ConfigButton"),
-                Tag = account
-            };
-            takeBtn.Click += (s, e) => SetSource(account);
-
-            var applyBtn = new Button
-            {
-                Content = "ПРИМЕНИТЬ ВСЕМ",
-                Style = (Style)FindResource("ConfigButton"),
-                Background = new SolidColorBrush(Color.FromRgb(61, 90, 112)),
-                Foreground = (SolidColorBrush)FindResource("SteamBlue"),
-                Margin = new Thickness(0, 5, 0, 0),
-                Tag = account
-            };
-            applyBtn.Click += (s, e) => ApplySource(account);
-
-            configPanel.Children.Add(takeBtn);
-            configPanel.Children.Add(applyBtn);
-
-            Grid.SetColumn(configPanel, 3);
-            grid.Children.Add(configPanel);
-
-            // В Tag передаем ТОЛЬКО логин (строку), а не весь объект!
-            var loginBtn = new Button
-            {
-                Content = "ВОЙТИ",
-                Style = (Style)FindResource("LoginButton"),
-                Margin = new Thickness(5, 0, 10, 0),
-                Tag = account.AccountName
-            };
-            loginBtn.Click += LoginButton_Click;
-
-            Grid.SetColumn(loginBtn, 4);
-            grid.Children.Add(loginBtn);
-
-            border.MouseRightButtonDown += (s, e) =>
-            {
-                _currentContextAccount = account;
+                _currentContextAccount = acc;
                 ShowContextMenu();
                 e.Handled = true;
-            };
+            }
+        }
 
-            return border;
+        private void MoreActionsButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is Button btn && btn.Tag is SteamAccount acc)
+            {
+                _currentContextAccount = acc;
+                ShowContextMenu();
+            }
+        }
+
+        private async void FavoriteButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is Button btn && btn.Tag is SteamAccount acc)
+            {
+                _currentContextAccount = acc;
+                await ToggleFavorite();
+            }
+        }
+
+        private void CopyLoginButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is Button btn && btn.Tag is SteamAccount acc)
+            {
+                Clipboard.SetText(acc.AccountName);
+                ShowNotification("Логин скопирован!");
+            }
+        }
+
+        private void CopyPasswordButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is Button btn && btn.Tag is SteamAccount acc)
+            {
+                var pwd = _credentials.GetPassword(acc.AccountName);
+                if (!string.IsNullOrEmpty(pwd))
+                {
+                    Clipboard.SetText(pwd);
+                    ShowNotification("Пароль скопирован!");
+                }
+                else
+                {
+                    MessageBox.Show("Пароль не сохранен для этого аккаунта.", "Информация",
+                        MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+            }
+        }
+
+        private void TakeConfigButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is Button btn && btn.Tag is SteamAccount acc)
+            {
+                SetSource(acc);
+                UpdateAccountsList();
+            }
+        }
+
+        private void ApplyConfigButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is Button btn && btn.Tag is SteamAccount acc)
+                ApplySource(acc);
         }
 
         private void ShowContextMenu()
         {
             var contextMenu = new ContextMenu();
-            contextMenu.Background = new SolidColorBrush(Color.FromRgb(42, 71, 94));
-            contextMenu.Foreground = Brushes.White;
 
             var copyLogin = new MenuItem { Header = "📋 Скопировать Логин", Tag = "copy_login" };
             copyLogin.Click += ContextMenuItem_Click;
@@ -588,6 +564,51 @@ namespace steamCenter
             var copyEmail = new MenuItem { Header = "📧 Скопировать Email", Tag = "copy_email" };
             copyEmail.Click += ContextMenuItem_Click;
             contextMenu.Items.Add(copyEmail);
+
+            contextMenu.Items.Add(new Separator());
+
+            // Подменю назначения группы
+            var groupMenu = new MenuItem { Header = "📁 Назначить группу" };
+            var currentGroupId = _currentContextAccount?.GroupId ?? "";
+
+            var noGroupItem = new MenuItem
+            {
+                Header = string.IsNullOrEmpty(currentGroupId) ? "✓ Без группы" : "Без группы",
+                Tag = ""
+            };
+            noGroupItem.Click += AssignGroupMenuItem_Click;
+            groupMenu.Items.Add(noGroupItem);
+
+            var groups = _groupsService.GetGroups();
+            if (groups.Count > 0)
+            {
+                groupMenu.Items.Add(new Separator());
+                foreach (var grp in groups)
+                {
+                    bool isSelected = string.Equals(currentGroupId, grp.Id, StringComparison.OrdinalIgnoreCase);
+                    var grpItem = new MenuItem
+                    {
+                        Header = isSelected ? $"✓ {grp.Name}" : grp.Name,
+                        Tag = grp.Id
+                    };
+                    grpItem.Click += AssignGroupMenuItem_Click;
+                    groupMenu.Items.Add(grpItem);
+                }
+            }
+
+            groupMenu.Items.Add(new Separator());
+            var manageGroupsItem = new MenuItem { Header = "⚙ Управлять группами...", Tag = "manage_groups" };
+            manageGroupsItem.Click += ContextMenuItem_Click;
+            groupMenu.Items.Add(manageGroupsItem);
+
+            contextMenu.Items.Add(groupMenu);
+
+            var timerHeader = _currentContextAccount?.HasTimer == true
+                ? "⏱ Изменить / удалить таймер..."
+                : "⏱ Привязать таймер...";
+            var timerItem = new MenuItem { Header = timerHeader, Tag = "configure_timer" };
+            timerItem.Click += ContextMenuItem_Click;
+            contextMenu.Items.Add(timerItem);
 
             contextMenu.Items.Add(new Separator());
 
@@ -618,6 +639,22 @@ namespace steamCenter
             contextMenu.IsOpen = true;
         }
 
+        private void AssignGroupMenuItem_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not MenuItem item || _currentContextAccount == null) return;
+            var groupId = item.Tag as string ?? "";
+
+            _groupsService.SetAccountGroup(_currentContextAccount.AccountName, groupId);
+            SyncAccountGroupAndTimer(_currentContextAccount, _groupsService.GetGroups().ToDictionary(g => g.Id, StringComparer.OrdinalIgnoreCase));
+            RebuildGroupFilterChips();
+            UpdateAccountsList();
+
+            var groupName = string.IsNullOrEmpty(_currentContextAccount.GroupName)
+                ? "Без группы"
+                : _currentContextAccount.GroupName;
+            ShowNotification($"{_currentContextAccount.AccountName} → {groupName}");
+        }
+
         private async void ContextMenuItem_Click(object sender, RoutedEventArgs e)
         {
             var item = sender as MenuItem;
@@ -646,6 +683,12 @@ namespace steamCenter
                         ShowNotification("Email скопирован!");
                     }
                     else MessageBox.Show("Email не сохранен для этого аккаунта.", "Информация", MessageBoxButton.OK, MessageBoxImage.Information);
+                    break;
+                case "manage_groups":
+                    OpenGroupsManager();
+                    break;
+                case "configure_timer":
+                    OpenTimerDialog(_currentContextAccount);
                     break;
                 case "edit_desc":
                     await EditDescription();
@@ -710,29 +753,23 @@ namespace steamCenter
 
             try
             {
-                // Читаем все строки файла, чтобы не нарушать его кодировку и структуру
                 List<string> lines = File.ReadAllLines(vdfPath, Encoding.UTF8).ToList();
-
                 string targetLower = targetLogin.Trim().ToLower();
 
                 int currentAccountStartIndex = -1;
                 int targetAccountStartIndex = -1;
 
-                // ШАГ 1: Находим, в каком месте файла лежит именно наш аккаунт
                 for (int i = 0; i < lines.Count; i++)
                 {
                     string line = lines[i].Trim();
 
-                    // Если строка — это SteamID64 (начинается на "7656...")
                     if (line.StartsWith("\"7656") && i + 1 < lines.Count && lines[i + 1].Contains("{"))
                     {
                         currentAccountStartIndex = i;
                     }
 
-                    // Ищем AccountName целевого аккаунта
                     if (line.StartsWith("\"AccountName\"", StringComparison.OrdinalIgnoreCase))
                     {
-                        // Извлекаем значение между кавычками
                         var matches = Regex.Matches(line, @"""([^""]+)""");
                         if (matches.Count >= 2)
                         {
@@ -752,7 +789,6 @@ namespace steamCenter
                     return;
                 }
 
-                // ШАГ 2: Проходим по файлу и точечно меняем только значения флагов 0 и 1
                 currentAccountStartIndex = -1;
                 for (int i = 0; i < lines.Count; i++)
                 {
@@ -763,7 +799,6 @@ namespace steamCenter
                         currentAccountStartIndex = i;
                     }
 
-                    // Меняем MostRecent (самый последний запущенный аккаунт)
                     if (line.StartsWith("\"MostRecent\"", StringComparison.OrdinalIgnoreCase))
                     {
                         if (currentAccountStartIndex == targetAccountStartIndex)
@@ -777,27 +812,23 @@ namespace steamCenter
                         }
                     }
 
-                    // Для нашего целевого аккаунта принудительно включаем сохранение пароля
                     if (line.StartsWith("\"RememberPassword\"", StringComparison.OrdinalIgnoreCase) && currentAccountStartIndex == targetAccountStartIndex)
                     {
                         lines[i] = lines[i].Replace("\"0\"", "\"1\"");
                         _logger.Info($"Установлен RememberPassword=1 для {targetLogin}");
                     }
 
-                    // Выключаем автономный режим, чтобы Стим не ругался на отсутствие сети
                     if (line.StartsWith("\"WantsOfflineMode\"", StringComparison.OrdinalIgnoreCase) && currentAccountStartIndex == targetAccountStartIndex)
                     {
                         lines[i] = lines[i].Replace("\"1\"", "\"0\"");
                     }
 
-                    // Включаем автоматический вход
                     if (line.StartsWith("\"AllowAutoLogin\"", StringComparison.OrdinalIgnoreCase) && currentAccountStartIndex == targetAccountStartIndex)
                     {
                         lines[i] = lines[i].Replace("\"0\"", "\"1\"");
                     }
                 }
 
-                // Записываем чистые строки обратно в файл
                 File.WriteAllLines(vdfPath, lines, Encoding.UTF8);
                 _logger.Info($"Файл loginusers.vdf успешно обновлен для: {targetLogin}");
             }
@@ -807,9 +838,6 @@ namespace steamCenter
             }
         }
 
-        /// <summary>
-        /// Установка AutoLoginUser в реестре
-        /// </summary>
         private void SetAutoLoginUser(string accountName)
         {
             try
@@ -830,9 +858,6 @@ namespace steamCenter
             }
         }
 
-        /// <summary>
-        /// Запуск Steam БЕЗ аргументов -login
-        /// </summary>
         private void StartSteam()
         {
             try
@@ -857,56 +882,41 @@ namespace steamCenter
             }
         }
 
-        /// <summary>
-        /// Главный метод входа в аккаунт
-        /// </summary>
         private void LoginButton_Click(object sender, RoutedEventArgs e)
         {
-            if (sender is not Button btn || btn.Tag == null) return;
+            if (sender is not Button btn || btn.Tag is not string accountName || string.IsNullOrWhiteSpace(accountName))
+                return;
 
-            string accountName = btn.Tag.ToString();
             _logger.Info($"Попытка входа в аккаунт: {accountName}");
 
             try
             {
-                // 1. Копируем пароль в буфер обмена (на всякий случай)
                 var password = _credentials.GetPassword(accountName);
                 if (!string.IsNullOrEmpty(password))
                 {
                     try { Clipboard.SetText(password); } catch { }
                 }
 
-                // 2. Обновляем статус
                 StatusLabel.Text = "Закрытие Steam...";
-
-                // 3. Безопасно закрываем Steam
                 ShutdownSteamGracefully();
 
-                // 4. Обновляем VDF файл
                 StatusLabel.Text = "Обновление конфигурации Steam...";
-                // Собственная запись файла не должна вызывать автоподхват.
                 _autoSync?.SuppressFor(TimeSpan.FromSeconds(3));
                 UpdateLoginUsersVdf(accountName);
 
-                // 5. Устанавливаем AutoLoginUser в реестре
                 StatusLabel.Text = "Настройка автоматического входа...";
                 SetAutoLoginUser(accountName);
 
-                // 6. Запускаем Steam БЕЗ ПАРАМЕТРОВ -login!
                 StatusLabel.Text = "Запуск Steam...";
                 StartSteam();
 
-                // 7. Обновляем время последнего входа
                 var account = _accounts.FirstOrDefault(a => a.AccountName == accountName);
                 if (account != null)
                 {
                     account.LastLogin = DateTime.Now;
                 }
 
-                // 8. Показываем уведомление
                 ShowNotification($"Вход в {accountName} выполнен!");
-
-                // 9. Обновляем список
                 UpdateAccountsList();
 
                 StatusLabel.Text = $"Steam запущен с аккаунтом: {accountName}";
@@ -923,7 +933,6 @@ namespace steamCenter
 
         private async void OpenAddAccount()
         {
-            // Занятые логины: аккаунты приложения + всё, для чего уже сохранён пароль.
             var reserved = _accounts.Select(a => a.AccountName)
                                     .Concat(_credentials.GetAllLogins())
                                     .Where(l => !string.IsNullOrWhiteSpace(l))
@@ -955,9 +964,6 @@ namespace steamCenter
 
         // ---- Автоподхват аккаунтов из loginusers.vdf ----
 
-        /// <summary>
-        /// Второй, дешёвый триггер автоподхвата: пользователь вернулся в приложение после логина в Steam.
-        /// </summary>
         protected override void OnActivated(EventArgs e)
         {
             base.OnActivated(e);
@@ -966,6 +972,8 @@ namespace steamCenter
 
         protected override void OnClosed(EventArgs e)
         {
+            _accountTimersClock.Stop();
+
             try
             {
                 if (_autoSync != null)
@@ -989,16 +997,11 @@ namespace steamCenter
             _ = SyncAccountsFromVdfAsync(silent: true);
         }
 
-        /// <summary>
-        /// Перечитывает loginusers.vdf и вливает изменения в _accounts.
-        /// Fail-open: любая ошибка только логируется, список остаётся рабочим.
-        /// </summary>
         private async Task SyncAccountsFromVdfAsync(bool silent)
         {
             if (_autoSync == null || _autoSyncInProgress || !_initialLoadCompleted)
                 return;
 
-            // Окно активируется часто — не читаем файл на каждое событие.
             if (silent && DateTime.UtcNow - _lastSilentSyncUtc < SilentSyncThrottle)
                 return;
 
@@ -1007,17 +1010,18 @@ namespace steamCenter
 
             try
             {
-                // Файловые операции — только в пуле потоков, UI не блокируем.
                 var entries = await Task.Run(() => _autoSync.ReadEntries());
                 var changed = await ApplyVdfEntriesAsync(entries);
 
                 if (changed)
                 {
-                    // Порядок как в LoadSteamAccounts: избранное и свежий вход сверху.
+                    SyncAllAccountsGroupsAndTimers();
                     _accounts = _accounts.OrderByDescending(x => x.IsFavorite)
                                          .ThenByDescending(x => x.LastLogin)
                                          .ToList();
+                    RebuildGroupFilterChips();
                     UpdateAccountsList();
+                    EnsureTimerClockState();
                 }
             }
             catch (Exception ex)
@@ -1033,10 +1037,6 @@ namespace steamCenter
             }
         }
 
-        /// <summary>
-        /// Вливает записи из loginusers.vdf в _accounts: совпадение по логину без учёта регистра.
-        /// Пользовательские данные (описание, email, пароль, избранное) не затираются.
-        /// </summary>
         private async Task<bool> ApplyVdfEntriesAsync(IReadOnlyList<LoginUserEntry> entries)
         {
             bool changed = false;
@@ -1067,11 +1067,10 @@ namespace steamCenter
                     changed = true;
                     _logger.Info($"Автоподхват: добавлен аккаунт «{entry.AccountName}» (SteamID64={entry.SteamId64})");
 
-                    await TryFillAvatarAsync(account);   // аватар не критичен, ошибки глушатся внутри
+                    await TryFillAvatarAsync(account);
                 }
                 else
                 {
-                    // Обновляем только пустые/устаревшие поля, чтобы не потерять данные пользователя.
                     if (string.IsNullOrWhiteSpace(existing.SteamId64) && !string.IsNullOrWhiteSpace(entry.SteamId64))
                     {
                         existing.SteamId64 = entry.SteamId64;
@@ -1106,7 +1105,6 @@ namespace steamCenter
             return changed;
         }
 
-        /// <summary>SteamID64 → AccountId32 (локальный хелпер, чтобы не менять LoadSteamAccounts).</summary>
         private static string ComputeAccountId32(string steamId64)
         {
             const ulong steamId64Base = 76561197960265728UL;
@@ -1115,7 +1113,6 @@ namespace steamCenter
                 : "";
         }
 
-        /// <summary>Догружает аватар существующим DownloadAvatar; ошибки только логируются.</summary>
         private async Task TryFillAvatarAsync(SteamAccount account)
         {
             try
@@ -1178,6 +1175,8 @@ namespace steamCenter
             {
                 _credentials.RemoveAccount(acc.AccountName);
                 _credentials.Save();
+                _groupsService.SetAccountGroup(acc.AccountName, "");
+                _groupsService.SetAccountTimer(acc.AccountName, null);
                 await LoadAllData();
                 ShowNotification($"Аккаунт {acc.AccountName} удален");
             }
@@ -1238,7 +1237,7 @@ namespace steamCenter
         private void SetSource(SteamAccount account)
         {
             _sourceId = account.AccountId32;
-            StatusLabel.Text = $" | Источник: {_sourceId}";
+            StatusLabel.Text = $"Источник: {_sourceId}";
             ShowNotification($"Источник конфигов установлен: {account.AccountName}");
         }
 
@@ -1246,7 +1245,7 @@ namespace steamCenter
         {
             if (string.IsNullOrEmpty(_sourceId))
             {
-                MessageBox.Show("Сначала выберите источник конфигов (кнопка 'ВЗЯТЬ КОНФИГИ')",
+                MessageBox.Show("Сначала выберите источник конфигов (кнопка 'Взять конфиг')",
                                "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
@@ -1332,10 +1331,6 @@ namespace steamCenter
             notification.Show();
         }
 
-        /// <summary>
-        /// Проверка VAC / Game / Community блокировок для всех аккаунтов со SteamID64.
-        /// silent = true — без диалогов (автозапуск), все проблемы только в лог.
-        /// </summary>
         private async Task CheckBansAsync(bool silent)
         {
             if (_bansCheckRunning)
@@ -1346,7 +1341,7 @@ namespace steamCenter
             {
                 _logger.Warning("Проверка банов пропущена: Steam Web API Key не задан");
                 if (!silent)
-                    MessageBox.Show("Сначала задайте Steam Web API Key — кнопка «API KEY» внизу окна.",
+                    MessageBox.Show("Сначала задайте Steam Web API Key — кнопка «🔑 API Key» внизу окна.",
                         "Steam API", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
@@ -1364,8 +1359,8 @@ namespace steamCenter
             _bansCheckRunning = true;
             BtnCheckBans.IsEnabled = false;
             var originalContent = BtnCheckBans.Content;
-            BtnCheckBans.Content = "⏳ ПРОВЕРКА";
-            StatusLabel.Text = " | Проверка банов...";
+            BtnCheckBans.Content = "⏳ Проверка...";
+            StatusLabel.Text = "Проверка банов...";
 
             try
             {
@@ -1386,7 +1381,6 @@ namespace steamCenter
                     }
                     else
                     {
-                        // API молча не возвращает несуществующие/недоступные ID.
                         account.BanKnown = false;
                         account.HasBan = false;
                         account.BanSummary = "";
@@ -1397,7 +1391,6 @@ namespace steamCenter
             }
             catch (Exception ex)
             {
-                // Проверка банов не должна ломать приложение — только лог и (для кнопки) уведомление.
                 _logger.Error("Ошибка проверки банов", ex);
                 if (!silent)
                     MessageBox.Show($"Не удалось проверить баны: {ex.Message}", "Steam API",
@@ -1406,9 +1399,10 @@ namespace steamCenter
             finally
             {
                 _bansCheckRunning = false;
-                BtnCheckBans.Content = originalContent ?? "🚫 БАНЫ";
+                BtnCheckBans.Content = originalContent ?? "🚫 Проверить баны";
                 BtnCheckBans.IsEnabled = true;
-                UpdateAccountsList(); // заодно вернёт StatusLabel к источнику конфига
+                StatusLabel.Text = "Готов";
+                UpdateAccountsList();
             }
         }
 
@@ -1417,5 +1411,314 @@ namespace steamCenter
         private void BtnNewAccount_Click(object sender, RoutedEventArgs e) => OpenAddAccount();
         private void BtnOpenDatabase_Click(object sender, RoutedEventArgs e) => OpenDatabase();
         private void BtnRefresh_Click(object sender, RoutedEventArgs e) => RefreshList();
+        private void BtnSettings_Click(object sender, RoutedEventArgs e) => OpenSettings();
+        private void BtnManageGroups_Click(object sender, RoutedEventArgs e) => OpenGroupsManager();
+
+        private void OpenSettings()
+        {
+            var dialog = new SettingsWindow(_appSettings)
+            {
+                Owner = this
+            };
+
+            if (dialog.ShowDialog() == true)
+            {
+                ShowNotification("Настройки интерфейса сохранены");
+            }
+        }
+
+        // ---- Группы аккаунтов и таймеры ----
+
+        private void OpenGroupsManager()
+        {
+            var dialog = new GroupsManagerDialog(_groupsService, _accounts.Select(a => a.AccountName))
+            {
+                Owner = this
+            };
+            dialog.ShowDialog();
+
+            if (dialog.Changed)
+            {
+                SyncAllAccountsGroupsAndTimers();
+                RebuildGroupFilterChips();
+                UpdateAccountsList();
+                EnsureTimerClockState();
+            }
+        }
+
+        private void OpenTimerDialog(SteamAccount? account)
+        {
+            if (account == null) return;
+
+            var existing = _groupsService.GetAccountTimer(account.AccountName);
+            var dialog = new AccountTimerDialog(
+                account,
+                _groupsService,
+                _accounts.Select(a => a.AccountName),
+                existing)
+            {
+                Owner = this
+            };
+
+            if (dialog.ShowDialog() == true)
+            {
+                _groupsService.SetAccountTimer(account.AccountName, dialog.ResultTimer);
+                SyncAllAccountsGroupsAndTimers();
+                RebuildGroupFilterChips();
+                UpdateAccountsList();
+                EnsureTimerClockState();
+
+                if (dialog.TimerRemoved)
+                    ShowNotification($"Таймер для {account.AccountName} удалён");
+                else if (dialog.ResultTimer != null)
+                    ShowNotification($"Таймер для {account.AccountName} установлен");
+            }
+            else if (dialog.GroupsModified)
+            {
+                SyncAllAccountsGroupsAndTimers();
+                RebuildGroupFilterChips();
+                UpdateAccountsList();
+            }
+        }
+
+        private void SyncAllAccountsGroupsAndTimers()
+        {
+            var groupsMap = _groupsService.GetGroups()
+                .ToDictionary(g => g.Id, StringComparer.OrdinalIgnoreCase);
+
+            foreach (var account in _accounts)
+            {
+                SyncAccountGroupAndTimer(account, groupsMap);
+            }
+        }
+
+        private void SyncAccountGroupAndTimer(SteamAccount account, Dictionary<string, AccountGroup> groupsMap)
+        {
+            var groupId = _groupsService.GetAccountGroupId(account.AccountName);
+            if (!string.IsNullOrEmpty(groupId) && groupsMap.TryGetValue(groupId, out var grp))
+            {
+                account.GroupId = grp.Id;
+                account.GroupName = grp.Name;
+                account.GroupColorHex = grp.ColorHex;
+            }
+            else
+            {
+                account.GroupId = "";
+                account.GroupName = "";
+                account.GroupColorHex = "#1A9FFF";
+            }
+
+            var timer = _groupsService.GetAccountTimer(account.AccountName);
+            account.ActiveTimer = timer;
+
+            if (timer != null && timer.IsActive)
+            {
+                var actionParts = new List<string>();
+                if (timer.ChangeGroup)
+                {
+                    var targetName = string.IsNullOrEmpty(timer.TargetGroupId)
+                        ? "Без группы"
+                        : (groupsMap.TryGetValue(timer.TargetGroupId, out var tg) ? tg.Name : "Без группы");
+                    actionParts.Add($"→ {targetName}");
+                }
+                if (timer.ChangeDescription)
+                {
+                    actionParts.Add("Описание");
+                }
+                account.TimerActionSummary = string.Join(", ", actionParts);
+            }
+            else
+            {
+                account.TimerActionSummary = "";
+            }
+        }
+
+        private void RebuildGroupFilterChips()
+        {
+            if (GroupFilterChipsPanel == null) return;
+
+            var groups = _groupsService.GetGroups();
+            if (_selectedGroupFilter != GroupFilterAll &&
+                _selectedGroupFilter != GroupFilterNone &&
+                !groups.Any(g => string.Equals(g.Id, _selectedGroupFilter, StringComparison.OrdinalIgnoreCase)))
+            {
+                _selectedGroupFilter = GroupFilterAll;
+            }
+
+            GroupFilterChipsPanel.Children.Clear();
+
+            var chipStyle = (Style)FindResource("FilterChip");
+
+            var allChip = new RadioButton
+            {
+                Style = chipStyle,
+                GroupName = "AccountGroupFilter",
+                Content = $"Все ({_accounts.Count})",
+                Tag = GroupFilterAll,
+                Padding = new Thickness(10, 4, 10, 4),
+                Margin = new Thickness(0, 0, 6, 4),
+                IsChecked = _selectedGroupFilter == GroupFilterAll
+            };
+            allChip.Checked += GroupFilterChip_Checked;
+            GroupFilterChipsPanel.Children.Add(allChip);
+
+            int noGroupCount = _accounts.Count(a => string.IsNullOrEmpty(a.GroupId));
+            var noneChip = new RadioButton
+            {
+                Style = chipStyle,
+                GroupName = "AccountGroupFilter",
+                Content = $"Без группы ({noGroupCount})",
+                Tag = GroupFilterNone,
+                Padding = new Thickness(10, 4, 10, 4),
+                Margin = new Thickness(0, 0, 6, 4),
+                IsChecked = _selectedGroupFilter == GroupFilterNone
+            };
+            noneChip.Checked += GroupFilterChip_Checked;
+            GroupFilterChipsPanel.Children.Add(noneChip);
+
+            foreach (var grp in groups)
+            {
+                int count = _accounts.Count(a => string.Equals(a.GroupId, grp.Id, StringComparison.OrdinalIgnoreCase));
+
+                Color c;
+                try { c = (Color)ColorConverter.ConvertFromString(grp.ColorHex); }
+                catch { c = Color.FromRgb(26, 159, 255); }
+                var dotBrush = new SolidColorBrush(c);
+                dotBrush.Freeze();
+
+                var contentPanel = new StackPanel { Orientation = Orientation.Horizontal };
+                contentPanel.Children.Add(new System.Windows.Shapes.Ellipse
+                {
+                    Width = 8,
+                    Height = 8,
+                    Fill = dotBrush,
+                    Margin = new Thickness(0, 0, 6, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                contentPanel.Children.Add(new TextBlock
+                {
+                    Text = $"{grp.Name} ({count})",
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+
+                var chip = new RadioButton
+                {
+                    Style = chipStyle,
+                    GroupName = "AccountGroupFilter",
+                    Content = contentPanel,
+                    Tag = grp.Id,
+                    Padding = new Thickness(10, 4, 10, 4),
+                    Margin = new Thickness(0, 0, 6, 4),
+                    IsChecked = string.Equals(_selectedGroupFilter, grp.Id, StringComparison.OrdinalIgnoreCase)
+                };
+                chip.Checked += GroupFilterChip_Checked;
+                GroupFilterChipsPanel.Children.Add(chip);
+            }
+        }
+
+        private void GroupFilterChip_Checked(object sender, RoutedEventArgs e)
+        {
+            if (sender is RadioButton rb && rb.Tag is string tag)
+            {
+                _selectedGroupFilter = tag;
+                UpdateAccountsList();
+            }
+        }
+
+        private void AccountTimersClock_Tick(object? sender, EventArgs e)
+        {
+            ProcessExpiredTimers();
+
+            foreach (var account in _accounts)
+            {
+                if (account.HasTimer)
+                    account.RefreshTimerDisplay();
+            }
+
+            EnsureTimerClockState();
+        }
+
+        private void EnsureTimerClockState()
+        {
+            bool hasActiveTimers = _groupsService.GetActiveTimers().Count > 0;
+            if (hasActiveTimers && !_accountTimersClock.IsEnabled)
+                _accountTimersClock.Start();
+            else if (!hasActiveTimers && _accountTimersClock.IsEnabled)
+                _accountTimersClock.Stop();
+        }
+
+        private void ProcessExpiredTimers()
+        {
+            var activeTimers = _groupsService.GetActiveTimers();
+            if (activeTimers.Count == 0) return;
+
+            var nowUtc = DateTime.UtcNow;
+            var expired = activeTimers.Where(t => t.Timer.TriggerAtUtc <= nowUtc).ToList();
+            if (expired.Count == 0) return;
+
+            var groupsMap = _groupsService.GetGroups()
+                .ToDictionary(g => g.Id, StringComparer.OrdinalIgnoreCase);
+
+            bool anyCredentialsSaved = false;
+            var notifications = new List<string>();
+
+            foreach (var (accountName, timer) in expired)
+            {
+                var changes = new List<string>();
+                var account = _accounts.FirstOrDefault(a =>
+                    string.Equals(a.AccountName, accountName, StringComparison.OrdinalIgnoreCase));
+
+                if (timer.ChangeGroup)
+                {
+                    string targetGroupId = timer.TargetGroupId ?? "";
+                    string targetGroupName = "Без группы";
+                    if (!string.IsNullOrEmpty(targetGroupId) && groupsMap.TryGetValue(targetGroupId, out var tg))
+                        targetGroupName = tg.Name;
+                    else
+                        targetGroupId = "";
+
+                    _groupsService.SetAccountGroup(accountName, targetGroupId);
+                    changes.Add($"группа → «{targetGroupName}»");
+                }
+
+                if (timer.ChangeDescription)
+                {
+                    _credentials.SetDescription(accountName, timer.NewDescription);
+                    anyCredentialsSaved = true;
+                    if (account != null)
+                        account.Description = timer.NewDescription;
+                    changes.Add("описание обновлено");
+                }
+
+                _groupsService.SetAccountTimer(accountName, null);
+
+                if (account != null)
+                    SyncAccountGroupAndTimer(account, groupsMap);
+
+                var summary = string.Join(", ", changes);
+                _logger.Info($"Сработал таймер для «{accountName}»: {summary}");
+                notifications.Add($"⏱ {accountName}: {summary}");
+            }
+
+            if (anyCredentialsSaved)
+                _credentials.Save();
+
+            RebuildGroupFilterChips();
+            UpdateAccountsList();
+
+            if (notifications.Count == 1)
+                ShowNotification(notifications[0]);
+            else if (notifications.Count > 1)
+                ShowNotification($"Сработало таймеров: {notifications.Count}");
+        }
+
+        private sealed class RelayCommand : ICommand
+        {
+            private readonly Action _execute;
+            public RelayCommand(Action execute) => _execute = execute;
+            public event EventHandler? CanExecuteChanged { add { } remove { } }
+            public bool CanExecute(object? parameter) => true;
+            public void Execute(object? parameter) => _execute();
+        }
     }
 }

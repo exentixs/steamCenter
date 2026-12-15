@@ -3,101 +3,98 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Редактирование аккаунта"
         Height="600"
-        Width="450"
+        Width="460"
         WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize"
-        Background="#1B2838">
-	<Grid Margin="15">
-		<Grid.RowDefinitions>
-			<RowDefinition Height="Auto"/>
-			<RowDefinition Height="Auto"/>
-			<RowDefinition Height="Auto"/>
-			<RowDefinition Height="Auto"/>
-			<RowDefinition Height="Auto"/>
-			<RowDefinition Height="Auto"/>
-			<RowDefinition Height="Auto"/>
-			<RowDefinition Height="Auto"/>
-			<RowDefinition Height="Auto"/>
-			<RowDefinition Height="Auto"/>
-			<RowDefinition Height="Auto"/>
-			<RowDefinition Height="Auto"/>
-			<RowDefinition Height="*"/>
-		</Grid.RowDefinitions>
+        Style="{StaticResource CustomWindowStyle}">
+    <Grid Margin="18,16,18,18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
 
-		<TextBlock Text="Логин Steam:"
-                   Foreground="White"
+        <TextBlock Text="Логин Steam:"
+                   Foreground="{DynamicResource TextPrimaryBrush}"
                    Grid.Row="0"
-                   Margin="0,0,0,2"/>
-		<TextBox x:Name="LoginBox"
+                   Margin="0,0,0,4"/>
+        <TextBox x:Name="LoginBox"
                  Grid.Row="1"
-                 Height="25"
+                 Height="32"
                  IsReadOnly="True"
-                 Margin="0,0,0,10"/>
+                 Margin="0,0,0,12"/>
 
-		<TextBlock Text="Пароль Steam:"
-                   Foreground="White"
+        <TextBlock Text="Пароль Steam:"
+                   Foreground="{DynamicResource TextPrimaryBrush}"
                    Grid.Row="2"
-                   Margin="0,0,0,2"/>
-		<PasswordBox x:Name="PasswordBox"
+                   Margin="0,0,0,4"/>
+        <PasswordBox x:Name="PasswordBox"
                      Grid.Row="3"
-                     Height="25"
-                     Margin="0,0,0,10"/>
+                     Height="32"
+                     Margin="0,0,0,12"/>
 
-		<TextBlock Text="Email:"
-                   Foreground="White"
+        <TextBlock Text="Email:"
+                   Foreground="{DynamicResource TextPrimaryBrush}"
                    Grid.Row="4"
-                   Margin="0,0,0,2"/>
-		<TextBox x:Name="EmailBox"
+                   Margin="0,0,0,4"/>
+        <TextBox x:Name="EmailBox"
                  Grid.Row="5"
-                 Height="25"
-                 Margin="0,0,0,10"/>
+                 Height="32"
+                 Margin="0,0,0,12"/>
 
-		<TextBlock Text="Пароль Email:"
-                   Foreground="White"
+        <TextBlock Text="Пароль Email:"
+                   Foreground="{DynamicResource TextPrimaryBrush}"
                    Grid.Row="6"
-                   Margin="0,0,0,2"/>
-		<PasswordBox x:Name="EmailPasswordBox"
+                   Margin="0,0,0,4"/>
+        <PasswordBox x:Name="EmailPasswordBox"
                      Grid.Row="7"
-                     Height="25"
-                     Margin="0,0,0,10"/>
+                     Height="32"
+                     Margin="0,0,0,12"/>
 
-		<TextBlock Text="Описание:"
-                   Foreground="White"
+        <TextBlock Text="Описание:"
+                   Foreground="{DynamicResource TextPrimaryBrush}"
                    Grid.Row="8"
-                   Margin="0,0,0,2"/>
-		<TextBox x:Name="DescriptionBox"
+                   Margin="0,0,0,4"/>
+        <TextBox x:Name="DescriptionBox"
                  Grid.Row="9"
-                 Height="25"
-                 Margin="0,0,0,10"/>
+                 Height="32"
+                 Margin="0,0,0,14"/>
 
-		<CheckBox x:Name="AutoCopyCheck"
+        <CheckBox x:Name="AutoCopyCheck"
                   Grid.Row="10"
                   Content="Автоматически копировать конфиги при входе"
-                  Foreground="White"
-                  Margin="0,0,0,5"/>
+                  Margin="0,0,0,8"/>
 
-		<CheckBox x:Name="SkipPasswordCheck"
+        <CheckBox x:Name="SkipPasswordCheck"
                   Grid.Row="11"
                   Content="Больше не спрашивать пароль при входе"
-                  Foreground="White"
-                  Margin="0,0,0,15"/>
+                  Margin="0,0,0,16"/>
 
-		<StackPanel Grid.Row="12"
+        <StackPanel Grid.Row="12"
                     Orientation="Horizontal"
-                    HorizontalAlignment="Right">
-			<Button Content="Сохранить"
-                    Width="85"
-                    Height="35"
-                    Background="#4CAF50"
-                    Foreground="White"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Bottom">
+            <Button Content="Сохранить"
+                    Style="{StaticResource SuccessButton}"
+                    MinWidth="96"
+                    Height="36"
                     Click="SaveButton_Click"
                     Margin="0,0,10,0"/>
-			<Button Content="Отмена"
-                    Width="85"
-                    Height="35"
-                    Background="#f44336"
-                    Foreground="White"
+            <Button Content="Отмена"
+                    Style="{StaticResource DangerButton}"
+                    MinWidth="90"
+                    Height="36"
                     Click="CancelButton_Click"/>
-		</StackPanel>
-	</Grid>
+        </StackPanel>
+    </Grid>
 </Window>
