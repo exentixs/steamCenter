@@ -15,6 +15,13 @@
 		<ImplicitUsings>enable</ImplicitUsings>
 		<RootNamespace>steamCenter</RootNamespace>
 		<ApplicationIcon>иконка.ico</ApplicationIcon>
+		<Product>Steam Center Ultimate</Product>
+		<Company>exentixs (https://github.com/exentixs/steamCenter)</Company>
+		<Authors>exentixs</Authors>
+		<Copyright>Copyright © 2026 exentixs</Copyright>
+		<Description>Менеджер аккаунтов Steam с проверкой VAC Live | https://github.com/exentixs/steamCenter</Description>
+		<RepositoryUrl>https://github.com/exentixs/steamCenter</RepositoryUrl>
+		<Version>1.1.0.0</Version>
 	</PropertyGroup>
 
 	<ItemGroup>

@@ -361,3 +361,8 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# Code signing certificates (keep private keys out of git)
+*.pfx
+*.p12
+*.cer

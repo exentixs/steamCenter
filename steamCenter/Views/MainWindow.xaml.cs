@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -60,6 +61,7 @@ namespace steamCenter
             OpenSettingsCommand = new RelayCommand(OpenSettings);
 
             InitializeComponent();
+            PreviewMouseLeftButtonDown += Window_PreviewMouseLeftButtonDown;
 
             _logger = new LoggerService();
             _steamPath = DetectSteamPath();
@@ -79,6 +81,40 @@ namespace steamCenter
                 await LoadAllData();
                 await CheckBansAsync(silent: true);
             };
+        }
+
+        private void Window_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ChangedButton != MouseButton.Left || e.ButtonState != MouseButtonState.Pressed)
+                return;
+
+            var current = e.OriginalSource as DependencyObject;
+            while (current != null)
+            {
+                if (current is ButtonBase ||
+                    current is TextBoxBase ||
+                    current is PasswordBox ||
+                    current is ComboBox ||
+                    current is Slider ||
+                    current is ScrollBar ||
+                    current is Thumb ||
+                    current is MenuItem ||
+                    current is ListBoxItem)
+                {
+                    return;
+                }
+
+                current = VisualTreeHelper.GetParent(current);
+            }
+
+            try
+            {
+                DragMove();
+            }
+            catch
+            {
+                // Игнорируем, если кнопка мыши уже отпущена
+            }
         }
 
         /// <summary>
