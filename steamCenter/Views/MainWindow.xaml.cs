@@ -11,6 +11,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using Newtonsoft.Json;
+using steamCenter.Plugins;
 using steamCenter.Services;
 
 namespace steamCenter
@@ -21,11 +22,14 @@ namespace steamCenter
         private CredentialService _credentials;
         private readonly AppSettingsService _appSettings;
         private readonly AccountGroupsService _groupsService;
+        private readonly VacLiveCacheService _vacLiveCache;
         private List<SteamAccount> _accounts = new List<SteamAccount>();
         private string _sourceId = "";
         private string _steamPath;
         private SteamAccount? _currentContextAccount;
         private bool _bansCheckRunning;
+        private bool _vacLiveCheckRunning;
+        private CancellationTokenSource? _vacLiveBatchCts;
 
         private const string GroupFilterAll = "__ALL__";
         private const string GroupFilterNone = "__NONE__";
@@ -62,6 +66,7 @@ namespace steamCenter
             _credentials = new CredentialService(_logger);
             _appSettings = new AppSettingsService(_logger);
             _groupsService = new AccountGroupsService(_logger);
+            _vacLiveCache = new VacLiveCacheService();
 
             _accountTimersClock = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
             _accountTimersClock.Tick += AccountTimersClock_Tick;
@@ -172,7 +177,9 @@ namespace steamCenter
             {
                 _credentials.Load();
                 _groupsService.Load();
+                _vacLiveCache.Load();
                 await LoadSteamAccounts();
+                ApplyCachedVacLiveToAllAccounts();
                 SyncAllAccountsGroupsAndTimers();
                 ProcessExpiredTimers();
                 _autoSync?.Start(_accounts.Select(a => a.AccountName));
@@ -610,6 +617,10 @@ namespace steamCenter
             timerItem.Click += ContextMenuItem_Click;
             contextMenu.Items.Add(timerItem);
 
+            var vacLiveItem = new MenuItem { Header = "🛡 Проверить VAC Live", Tag = "check_vac_live" };
+            vacLiveItem.Click += ContextMenuItem_Click;
+            contextMenu.Items.Add(vacLiveItem);
+
             contextMenu.Items.Add(new Separator());
 
             var editDesc = new MenuItem { Header = "📝 Изменить описание", Tag = "edit_desc" };
@@ -689,6 +700,9 @@ namespace steamCenter
                     break;
                 case "configure_timer":
                     OpenTimerDialog(_currentContextAccount);
+                    break;
+                case "check_vac_live":
+                    await CheckSingleAccountVacLiveAsync(_currentContextAccount);
                     break;
                 case "edit_desc":
                     await EditDescription();
@@ -1408,6 +1422,344 @@ namespace steamCenter
 
         private async void BtnCheckBans_Click(object sender, RoutedEventArgs e) => await CheckBansAsync(silent: false);
 
+        private async void BtnCheckAllVacLive_Click(object sender, RoutedEventArgs e)
+        {
+            if (_vacLiveCheckRunning && _vacLiveBatchCts != null)
+            {
+                _vacLiveBatchCts.Cancel();
+                BtnCheckAllVacLive.IsEnabled = false;
+                BtnCheckAllVacLive.Content = "⏳ Остановка...";
+                return;
+            }
+
+            await CheckAllVacLiveAsync();
+        }
+
+        private async Task CheckSingleAccountVacLiveAsync(SteamAccount account)
+        {
+            if (_vacLiveCheckRunning)
+                return;
+
+            if (!uint.TryParse(account.AccountId32, out uint targetAccountId) || targetAccountId == 0)
+            {
+                MessageBox.Show("У этого аккаунта отсутствует AccountId32.", "Проверка VAC Live",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            uint activeAccountId = Cs2VacLiveChecker.GetActiveSteamAccountId32();
+            if (activeAccountId != targetAccountId)
+            {
+                await CheckAccountsVacLiveBatchAsync(new List<SteamAccount> { account });
+                return;
+            }
+
+            _vacLiveCheckRunning = true;
+            BtnCheckAllVacLive.IsEnabled = false;
+            StatusLabel.Text = $"Проверка VAC Live ({account.AccountName})...";
+
+            try
+            {
+                var status = await Cs2VacLiveChecker.CheckViaSubprocessAsync(targetAccountId, _steamPath);
+                if (status.Success)
+                {
+                    ApplyVacLiveResult(account, status);
+                    var summary = status.FormatSummary();
+                    _logger.Info($"VAC Live проверка (ID32={targetAccountId}): {summary}");
+                    ShowNotification($"CS2 ({account.PersonaName}): {summary}");
+                }
+                else
+                {
+                    _logger.Warning($"VAC Live проверка не удалась (ID32={targetAccountId}): {status.Error}");
+                    MessageBox.Show(
+                        $"Не удалось получить статус VAC Live от CS2 Game Coordinator:\n{status.Error}",
+                        "Проверка VAC Live",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Error("Ошибка проверки VAC Live", ex);
+                MessageBox.Show($"Ошибка проверки VAC Live: {ex.Message}", "Проверка VAC Live",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            finally
+            {
+                _vacLiveCheckRunning = false;
+                BtnCheckAllVacLive.IsEnabled = true;
+                StatusLabel.Text = "Готов";
+                UpdateAccountsList();
+            }
+        }
+
+        private async Task CheckAllVacLiveAsync()
+        {
+            if (_vacLiveCheckRunning)
+                return;
+
+            var targets = _accounts
+                .Where(a => !string.IsNullOrWhiteSpace(a.AccountName) &&
+                            uint.TryParse(a.AccountId32, out uint id32) && id32 > 0)
+                .ToList();
+
+            if (targets.Count == 0)
+            {
+                MessageBox.Show("Нет аккаунтов с AccountName и AccountId32 для проверки.",
+                    "Проверка VAC Live", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            var confirm = MessageBox.Show(
+                $"Будет выполнена поочерёдная проверка VAC Live для {targets.Count} аккаунт(ов).\n" +
+                "Для каждого аккаунта Steam будет перезапущен в фоне (-silent), а после завершения вернётся исходный аккаунт.\n\nПродолжить?",
+                "Проверка всех аккаунтов (VAC Live)",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+
+            if (confirm != MessageBoxResult.Yes)
+                return;
+
+            await CheckAccountsVacLiveBatchAsync(targets);
+        }
+
+        private async Task CheckAccountsVacLiveBatchAsync(List<SteamAccount> targets)
+        {
+            _vacLiveCheckRunning = true;
+            _vacLiveBatchCts = new CancellationTokenSource();
+            var ct = _vacLiveBatchCts.Token;
+
+            var originalAllContent = BtnCheckAllVacLive.Content;
+            BtnCheckAllVacLive.Content = "⏹ Стоп VAC Live";
+
+            uint originalActiveId = Cs2VacLiveChecker.GetActiveSteamAccountId32();
+            string? originalAccountName = _accounts
+                .FirstOrDefault(a => string.Equals(a.AccountId32, originalActiveId.ToString(), StringComparison.Ordinal))
+                ?.AccountName;
+            if (string.IsNullOrWhiteSpace(originalAccountName))
+            {
+                try
+                {
+                    using var key = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam");
+                    originalAccountName = key?.GetValue("AutoLoginUser")?.ToString();
+                }
+                catch { }
+            }
+
+            int checkedCount = 0;
+            int foundCount = 0;
+
+            try
+            {
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var account = targets[i];
+                    if (!uint.TryParse(account.AccountId32, out uint targetId32) || targetId32 == 0)
+                        continue;
+
+                    StatusLabel.Text = $"VAC Live [{i + 1}/{targets.Count}]: {account.PersonaName} ({account.AccountName})...";
+
+                    bool switched = await EnsureSteamAccountActiveAsync(account.AccountName, targetId32, ct);
+                    if (!switched)
+                    {
+                        account.VacLiveChecked = true;
+                        account.HasVacLive = false;
+                        account.VacLiveSummary = "VAC Live: не удалось войти";
+                        account.VacLiveTooltip = "Steam не смог автоматически войти в этот аккаунт (возможно, не сохранён пароль)";
+                        UpdateAccountsList();
+                        continue;
+                    }
+
+                    VacLiveStatus status = await Cs2VacLiveChecker.CheckViaSubprocessAsync(targetId32, _steamPath, ct);
+                    if (!status.Success && status.Error.Contains("CreateSteamPipe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await Task.Delay(2500, ct);
+                        status = await Cs2VacLiveChecker.CheckViaSubprocessAsync(targetId32, _steamPath, ct);
+                    }
+
+                    if (status.Success)
+                    {
+                        ApplyVacLiveResult(account, status);
+                        checkedCount++;
+                        if (status.IsActivePenalty)
+                            foundCount++;
+                        _logger.Info($"VAC Live [{account.AccountName}]: {status.FormatSummary()}");
+                    }
+                    else
+                    {
+                        account.VacLiveChecked = true;
+                        account.HasVacLive = false;
+                        account.VacLiveSummary = $"VAC Live: {status.Error}";
+                        account.VacLiveTooltip = status.Error;
+                        _logger.Warning($"VAC Live [{account.AccountName}]: {status.Error}");
+                    }
+
+                    UpdateAccountsList();
+                }
+
+                ShowNotification($"VAC Live проверка завершена: проверено {checkedCount}/{targets.Count}, активных блокировок: {foundCount}");
+            }
+            catch (OperationCanceledException)
+            {
+                _logger.Info("Массовая проверка VAC Live остановлена пользователем");
+                ShowNotification($"Проверка VAC Live остановлена (проверено {checkedCount} из {targets.Count})");
+            }
+            catch (Exception ex)
+            {
+                _logger.Error("Ошибка массовой проверки VAC Live", ex);
+                MessageBox.Show($"Ошибка проверки VAC Live: {ex.Message}", "Проверка VAC Live",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            finally
+            {
+                if (!string.IsNullOrWhiteSpace(originalAccountName) && originalActiveId > 0)
+                {
+                    uint nowActive = Cs2VacLiveChecker.GetActiveSteamAccountId32();
+                    if (nowActive != originalActiveId)
+                    {
+                        StatusLabel.Text = $"Возврат Steam в {originalAccountName}...";
+                        try
+                        {
+                            await EnsureSteamAccountActiveAsync(originalAccountName, originalActiveId, CancellationToken.None);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.Warning($"Не удалось вернуть исходный аккаунт {originalAccountName}: {ex.Message}");
+                        }
+                    }
+                }
+
+                _vacLiveBatchCts?.Dispose();
+                _vacLiveBatchCts = null;
+                _vacLiveCheckRunning = false;
+                BtnCheckAllVacLive.Content = originalAllContent ?? "🛡 Проверить VAC Live";
+                BtnCheckAllVacLive.IsEnabled = true;
+                StatusLabel.Text = "Готов";
+                UpdateAccountsList();
+            }
+        }
+
+        private void ApplyCachedVacLiveToAllAccounts()
+        {
+            foreach (var account in _accounts)
+            {
+                var entry = _vacLiveCache.GetEntry(account.AccountId32, account.SteamId64);
+                if (entry == null)
+                    continue;
+
+                account.VacLiveChecked = true;
+                account.VacLiveIsVacLive = entry.IsVacLive;
+                account.VacLiveReason = entry.PenaltyReason;
+                account.VacLiveCheckedAtUtc = entry.CheckedAtUtc;
+
+                if (entry.HasPenalty && entry.CooldownUntilUtc.HasValue && entry.CooldownUntilUtc.Value > DateTimeOffset.UtcNow)
+                {
+                    account.HasVacLive = true;
+                    account.VacLiveUntilUtc = entry.CooldownUntilUtc.Value;
+                    account.RefreshVacLiveDisplay();
+                }
+                else
+                {
+                    account.HasVacLive = false;
+                    account.VacLiveUntilUtc = null;
+                    account.VacLiveSummary = "CS2: Чист";
+                    account.VacLiveTooltip = $"CS2 Game Coordinator: блокировки отсутствуют (проверено {entry.CheckedAtUtc.LocalDateTime:dd.MM.yyyy HH:mm})";
+                    if (string.IsNullOrWhiteSpace(account.BanTooltip))
+                        account.BanTooltip = account.VacLiveTooltip;
+                }
+            }
+        }
+
+        private void ApplyVacLiveResult(SteamAccount? account, VacLiveStatus status)
+        {
+            if (account == null) return;
+
+            if (uint.TryParse(account.AccountId32, out uint id32) && id32 > 0)
+                _vacLiveCache.SaveEntry(id32, account.SteamId64, status);
+
+            account.VacLiveChecked = true;
+            account.HasVacLive = status.IsActivePenalty;
+            account.VacLiveIsVacLive = status.IsVacLive;
+            account.VacLiveReason = status.PenaltyReason;
+            account.VacLiveUntilUtc = status.IsActivePenalty ? status.CooldownUntil : null;
+            account.VacLiveCheckedAtUtc = DateTimeOffset.UtcNow;
+            account.VacLiveSummary = status.FormatSummary();
+            account.VacLiveTooltip = status.FormatTooltip();
+            if (status.IsActivePenalty || string.IsNullOrWhiteSpace(account.BanTooltip))
+                account.BanTooltip = status.FormatTooltip();
+
+            EnsureTimerClockState();
+        }
+
+        private async Task<bool> EnsureSteamAccountActiveAsync(string accountName, uint targetId32, CancellationToken ct)
+        {
+            uint current = Cs2VacLiveChecker.GetActiveSteamAccountId32();
+            if (current == targetId32 && IsSteamProcessAlive())
+                return true;
+
+            var steamExe = Path.Combine(_steamPath, "steam.exe");
+            if (!File.Exists(steamExe))
+                return false;
+
+            // Завершаем текущий Steam
+            if (Process.GetProcessesByName("steam").Length > 0)
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo(steamExe, "-shutdown") { UseShellExecute = false, CreateNoWindow = true });
+                }
+                catch { }
+
+                for (int i = 0; i < 20; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (Process.GetProcessesByName("steam").Length == 0)
+                        break;
+                    await Task.Delay(500, ct);
+                }
+
+                foreach (var proc in Process.GetProcessesByName("steam"))
+                {
+                    try { proc.Kill(entireProcessTree: true); } catch { }
+                }
+                await Task.Delay(500, ct);
+            }
+
+            SetAutoLoginUser(accountName);
+            Process.Start(new ProcessStartInfo(steamExe, "-silent") { UseShellExecute = true });
+
+            // Ждём входа в целевой аккаунт и инициализации IPC
+            for (int i = 0; i < 50; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                await Task.Delay(500, ct);
+
+                if (Cs2VacLiveChecker.GetActiveSteamAccountId32() == targetId32 && IsSteamProcessAlive())
+                {
+                    await Task.Delay(2500, ct);
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsSteamProcessAlive()
+        {
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam\ActiveProcess");
+                if (key?.GetValue("pid") is int pid && pid > 0)
+                {
+                    using var proc = Process.GetProcessById(pid);
+                    return !proc.HasExited;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private void BtnNewAccount_Click(object sender, RoutedEventArgs e) => OpenAddAccount();
         private void BtnOpenDatabase_Click(object sender, RoutedEventArgs e) => OpenDatabase();
         private void BtnRefresh_Click(object sender, RoutedEventArgs e) => RefreshList();
@@ -1633,6 +1985,8 @@ namespace steamCenter
             {
                 if (account.HasTimer)
                     account.RefreshTimerDisplay();
+                if (account.VacLiveUntilUtc.HasValue)
+                    account.RefreshVacLiveDisplay();
             }
 
             EnsureTimerClockState();
@@ -1640,7 +1994,8 @@ namespace steamCenter
 
         private void EnsureTimerClockState()
         {
-            bool hasActiveTimers = _groupsService.GetActiveTimers().Count > 0;
+            bool hasActiveTimers = _groupsService.GetActiveTimers().Count > 0 ||
+                                   _accounts.Any(a => a.VacLiveUntilUtc.HasValue);
             if (hasActiveTimers && !_accountTimersClock.IsEnabled)
                 _accountTimersClock.Start();
             else if (!hasActiveTimers && _accountTimersClock.IsEnabled)

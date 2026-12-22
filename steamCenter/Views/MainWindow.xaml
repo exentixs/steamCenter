@@ -20,7 +20,7 @@
         <KeyBinding Key="OemComma" Modifiers="Control" Command="{Binding OpenSettingsCommand, RelativeSource={RelativeSource AncestorType=Window}}"/>
     </Window.InputBindings>
 
-    <Grid Margin="18,16,18,16">
+    <Grid Margin="14,12,14,12">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
@@ -30,7 +30,7 @@
         </Grid.RowDefinitions>
 
         <!-- Заголовок и статус -->
-        <Grid Grid.Row="0" Margin="0,0,0,14">
+        <Grid Grid.Row="0" Margin="0,0,0,10">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="Auto"/>
@@ -40,7 +40,7 @@
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock Text="STEAM CENTER"
                                Foreground="{DynamicResource TextPrimaryBrush}"
-                               FontSize="22"
+                               FontSize="20"
                                FontWeight="Bold"/>
                     <Border Background="{DynamicResource BadgeBlueBgBrush}"
                             BorderBrush="{DynamicResource BadgeBlueBorderBrush}"
@@ -617,7 +617,7 @@
         </Border>
 
         <!-- Нижняя панель действий -->
-        <Grid Grid.Row="4" Margin="0,14,0,0">
+        <Grid Grid.Row="4" Margin="0,10,0,0">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="Auto"/>
@@ -626,25 +626,36 @@
             <StackPanel Grid.Column="0" Orientation="Horizontal">
                 <Button x:Name="BtnNewAccount"
                         Style="{StaticResource PrimaryButton}"
-                        Content="➕ Новый аккаунт"
+                        Content="➕ Новый"
+                        Padding="12,7"
                         Click="BtnNewAccount_Click"
                         ToolTip="Добавить учётные данные аккаунта (Ctrl+N)"/>
                 <Button x:Name="BtnRefresh"
                         Style="{StaticResource BaseModernButton}"
                         Content="🔄 Обновить"
-                        Margin="10,0,0,0"
+                        Padding="11,7"
+                        Margin="8,0,0,0"
                         Click="BtnRefresh_Click"
                         ToolTip="Перечитать данные Steam и базу аккаунтов (F5)"/>
                 <Button x:Name="BtnCheckBans"
                         Style="{StaticResource DangerButton}"
-                        Content="🚫 Проверить баны"
-                        Margin="10,0,0,0"
+                        Content="🚫 Баны"
+                        Padding="11,7"
+                        Margin="8,0,0,0"
                         Click="BtnCheckBans_Click"
                         ToolTip="Проверить VAC / Game / Community блокировки через Steam Web API"/>
+                <Button x:Name="BtnCheckAllVacLive"
+                        Style="{StaticResource BaseModernButton}"
+                        Content="🛡 Проверить VAC Live"
+                        Padding="11,7"
+                        Margin="8,0,0,0"
+                        Click="BtnCheckAllVacLive_Click"
+                        ToolTip="Проверить VAC Live и кулдауны CS2 на всех аккаунтах (для одного аккаунта — ПКМ по карточке)"/>
                 <Button x:Name="BtnSteamApiKey"
                         Style="{StaticResource BaseModernButton}"
                         Content="🔑 API Key"
-                        Margin="10,0,0,0"
+                        Padding="11,7"
+                        Margin="8,0,0,0"
                         Click="BtnSteamApiKey_Click"
                         ToolTip="Настроить Steam Web API Key для проверки банов"/>
             </StackPanel>
@@ -652,7 +663,8 @@
             <Button x:Name="BtnOpenDatabase"
                     Grid.Column="1"
                     Style="{StaticResource GhostButton}"
-                    Content="📂 Папка данных"
+                    Content="📂 Данные"
+                    Padding="10,7"
                     Click="BtnOpenDatabase_Click"
                     ToolTip="Открыть каталог %LocalAppData%\SteamSwitcher"/>
         </Grid>

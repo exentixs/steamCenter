@@ -7,6 +7,7 @@ using System.Text;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Newtonsoft.Json;
+using steamCenter.Plugins;
 using steamCenter.Services;
 
 namespace steamCenter
@@ -37,6 +38,14 @@ namespace steamCenter
         private bool _hasBan;
         private string _banSummary = "";
         private string _banTooltip = "";
+        private bool _vacLiveChecked;
+        private bool _hasVacLive;
+        private string _vacLiveSummary = "";
+        private string _vacLiveTooltip = "";
+        private DateTimeOffset? _vacLiveUntilUtc;
+        private bool _vacLiveIsVacLive;
+        private int _vacLiveReason;
+        private DateTimeOffset? _vacLiveCheckedAtUtc;
         private bool _isConfigSource;
         private string _groupId = "";
         private string _groupName = "";
@@ -195,6 +204,103 @@ namespace steamCenter
         {
             get => _banTooltip;
             set => SetField(ref _banTooltip, value);
+        }
+
+        [JsonIgnore]
+        public bool VacLiveChecked
+        {
+            get => _vacLiveChecked;
+            set
+            {
+                if (SetField(ref _vacLiveChecked, value))
+                {
+                    OnPropertyChanged(nameof(BanState));
+                    OnPropertyChanged(nameof(BanDisplayText));
+                }
+            }
+        }
+
+        [JsonIgnore]
+        public bool HasVacLive
+        {
+            get => _hasVacLive;
+            set
+            {
+                if (SetField(ref _hasVacLive, value))
+                {
+                    OnPropertyChanged(nameof(BanState));
+                    OnPropertyChanged(nameof(BanDisplayText));
+                }
+            }
+        }
+
+        [JsonIgnore]
+        public string VacLiveSummary
+        {
+            get => _vacLiveSummary;
+            set
+            {
+                if (SetField(ref _vacLiveSummary, value))
+                    OnPropertyChanged(nameof(BanDisplayText));
+            }
+        }
+
+        [JsonIgnore]
+        public string VacLiveTooltip
+        {
+            get => _vacLiveTooltip;
+            set => SetField(ref _vacLiveTooltip, value);
+        }
+
+        [JsonIgnore]
+        public DateTimeOffset? VacLiveUntilUtc
+        {
+            get => _vacLiveUntilUtc;
+            set => SetField(ref _vacLiveUntilUtc, value);
+        }
+
+        [JsonIgnore]
+        public bool VacLiveIsVacLive
+        {
+            get => _vacLiveIsVacLive;
+            set => SetField(ref _vacLiveIsVacLive, value);
+        }
+
+        [JsonIgnore]
+        public int VacLiveReason
+        {
+            get => _vacLiveReason;
+            set => SetField(ref _vacLiveReason, value);
+        }
+
+        [JsonIgnore]
+        public DateTimeOffset? VacLiveCheckedAtUtc
+        {
+            get => _vacLiveCheckedAtUtc;
+            set => SetField(ref _vacLiveCheckedAtUtc, value);
+        }
+
+        public void RefreshVacLiveDisplay()
+        {
+            if (!_vacLiveChecked || !_vacLiveUntilUtc.HasValue)
+                return;
+
+            if (_vacLiveUntilUtc.Value <= DateTimeOffset.UtcNow)
+            {
+                HasVacLive = false;
+                VacLiveUntilUtc = null;
+                VacLiveSummary = "CS2: Чист";
+                VacLiveTooltip = "CS2: срок блокировки истёк";
+                if (!_hasBan)
+                    BanTooltip = VacLiveTooltip;
+                return;
+            }
+
+            VacLiveSummary = VacLiveCacheService.FormatRemainingSummary(_vacLiveIsVacLive, _vacLiveUntilUtc.Value);
+            VacLiveTooltip = VacLiveCacheService.FormatRemainingTooltip(
+                _vacLiveIsVacLive, _vacLiveUntilUtc.Value, _vacLiveReason, _vacLiveCheckedAtUtc);
+            if (_hasVacLive || string.IsNullOrWhiteSpace(BanTooltip))
+                BanTooltip = VacLiveTooltip;
         }
 
         [JsonIgnore]
@@ -379,20 +485,40 @@ namespace steamCenter
         {
             get
             {
-                if (!_banChecked) return AccountBanState.NotChecked;
-                if (!_banKnown) return AccountBanState.Unknown;
-                return _hasBan ? AccountBanState.Banned : AccountBanState.Clean;
+                if (_hasVacLive) return AccountBanState.Banned;
+                if (_banChecked)
+                {
+                    if (!_banKnown) return AccountBanState.Unknown;
+                    return _hasBan ? AccountBanState.Banned : AccountBanState.Clean;
+                }
+                if (_vacLiveChecked) return AccountBanState.Clean;
+                return AccountBanState.NotChecked;
             }
         }
 
         [JsonIgnore]
-        public string BanDisplayText => BanState switch
+        public string BanDisplayText
         {
-            AccountBanState.Banned => string.IsNullOrWhiteSpace(_banSummary) ? "Бан" : _banSummary,
-            AccountBanState.Clean => string.IsNullOrWhiteSpace(_banSummary) ? "Чист" : _banSummary,
-            AccountBanState.Unknown => "Баны: нет данных",
-            _ => ""
-        };
+            get
+            {
+                if (_hasVacLive && !string.IsNullOrWhiteSpace(_vacLiveSummary))
+                {
+                    return _hasBan && !string.IsNullOrWhiteSpace(_banSummary)
+                        ? $"{_banSummary} | {_vacLiveSummary}"
+                        : _vacLiveSummary;
+                }
+
+                return BanState switch
+                {
+                    AccountBanState.Banned => string.IsNullOrWhiteSpace(_banSummary) ? "Бан" : _banSummary,
+                    AccountBanState.Clean => !string.IsNullOrWhiteSpace(_banSummary)
+                        ? _banSummary
+                        : (!string.IsNullOrWhiteSpace(_vacLiveSummary) ? _vacLiveSummary : "Чист"),
+                    AccountBanState.Unknown => "Баны: нет данных",
+                    _ => ""
+                };
+            }
+        }
 
         [JsonIgnore]
         public string Initials
