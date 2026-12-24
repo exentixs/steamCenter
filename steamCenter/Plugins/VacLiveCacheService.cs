@@ -12,6 +12,10 @@ namespace steamCenter.Plugins
         public int PenaltyReason { get; set; }
         public DateTimeOffset? CooldownUntilUtc { get; set; }
         public DateTimeOffset CheckedAtUtc { get; set; }
+        public int PremierRating { get; set; }
+        public int PremierWins { get; set; }
+        public int ProfileLevel { get; set; }
+        public int ProfileXp { get; set; } = -1;
     }
 
     /// <summary>
@@ -68,7 +72,11 @@ namespace steamCenter.Plugins
                     IsVacLive = status.IsVacLive,
                     PenaltyReason = status.PenaltyReason,
                     CooldownUntilUtc = status.IsActivePenalty ? status.CooldownUntil : null,
-                    CheckedAtUtc = DateTimeOffset.UtcNow
+                    CheckedAtUtc = DateTimeOffset.UtcNow,
+                    PremierRating = status.PremierRating,
+                    PremierWins = status.PremierWins,
+                    ProfileLevel = status.ProfileLevel,
+                    ProfileXp = status.ProfileXp
                 };
                 SaveUnsafe();
             }
@@ -152,5 +160,22 @@ namespace steamCenter.Plugins
             return $"{prefix} до {localUntil:dd.MM.yyyy HH:mm} " +
                    $"(осталось {(int)remaining.TotalDays} дн. {remaining.Hours} ч. {remaining.Minutes} мин., reason={reason}{checkedPart})";
         }
+
+        public static string GetProfileRankName(int level) => level switch
+        {
+            <= 0 => "Нет ранга",
+            1 => "Новобранец",
+            <= 4 => "Рядовой",
+            <= 8 => "Капрал",
+            <= 12 => "Сержант",
+            <= 16 => "Мастер-сержант",
+            <= 20 => "Старший сержант",
+            <= 24 => "Лейтенант",
+            <= 28 => "Капитан",
+            <= 32 => "Майор",
+            <= 36 => "Полковник",
+            <= 39 => "Бригадный генерал",
+            _ => "Маршал"
+        };
     }
 }

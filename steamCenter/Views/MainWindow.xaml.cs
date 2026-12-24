@@ -653,7 +653,7 @@ namespace steamCenter
             timerItem.Click += ContextMenuItem_Click;
             contextMenu.Items.Add(timerItem);
 
-            var vacLiveItem = new MenuItem { Header = "🛡 Проверить VAC Live", Tag = "check_vac_live" };
+            var vacLiveItem = new MenuItem { Header = "🛡 Проверить аккаунт (CS2)", Tag = "check_vac_live" };
             vacLiveItem.Click += ContextMenuItem_Click;
             contextMenu.Items.Add(vacLiveItem);
 
@@ -1547,14 +1547,18 @@ namespace steamCenter
             }
 
             var confirm = MessageBox.Show(
-                $"Будет выполнена поочерёдная проверка VAC Live для {targets.Count} аккаунт(ов).\n" +
+                $"Будет выполнена проверка {targets.Count} аккаунт(ов): VAC Live, блокировки (при наличии API Key), звание и Premier-рейтинг CS2.\n" +
                 "Для каждого аккаунта Steam будет перезапущен в фоне (-silent), а после завершения вернётся исходный аккаунт.\n\nПродолжить?",
-                "Проверка всех аккаунтов (VAC Live)",
+                "Проверка аккаунтов (CS2 + Баны)",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Question);
 
             if (confirm != MessageBoxResult.Yes)
                 return;
+
+            // Если задан Steam Web API Key — предварительно обновляем VAC / Game / Community баны
+            if (!string.IsNullOrEmpty(_appSettings.GetSteamApiKey()))
+                await CheckBansAsync(silent: true);
 
             await CheckAccountsVacLiveBatchAsync(targets);
         }
@@ -1566,7 +1570,7 @@ namespace steamCenter
             var ct = _vacLiveBatchCts.Token;
 
             var originalAllContent = BtnCheckAllVacLive.Content;
-            BtnCheckAllVacLive.Content = "⏹ Стоп VAC Live";
+            BtnCheckAllVacLive.Content = "⏹ Стоп проверка";
 
             uint originalActiveId = Cs2VacLiveChecker.GetActiveSteamAccountId32();
             string? originalAccountName = _accounts
@@ -1594,7 +1598,7 @@ namespace steamCenter
                     if (!uint.TryParse(account.AccountId32, out uint targetId32) || targetId32 == 0)
                         continue;
 
-                    StatusLabel.Text = $"VAC Live [{i + 1}/{targets.Count}]: {account.PersonaName} ({account.AccountName})...";
+                    StatusLabel.Text = $"Проверка [{i + 1}/{targets.Count}]: {account.PersonaName} ({account.AccountName})...";
 
                     bool switched = await EnsureSteamAccountActiveAsync(account.AccountName, targetId32, ct);
                     if (!switched)
@@ -1634,7 +1638,7 @@ namespace steamCenter
                     UpdateAccountsList();
                 }
 
-                ShowNotification($"VAC Live проверка завершена: проверено {checkedCount}/{targets.Count}, активных блокировок: {foundCount}");
+                ShowNotification($"Проверка завершена: проверено {checkedCount}/{targets.Count}, активных VAC Live/КД: {foundCount}");
             }
             catch (OperationCanceledException)
             {
@@ -1669,7 +1673,7 @@ namespace steamCenter
                 _vacLiveBatchCts?.Dispose();
                 _vacLiveBatchCts = null;
                 _vacLiveCheckRunning = false;
-                BtnCheckAllVacLive.Content = originalAllContent ?? "🛡 Проверить VAC Live";
+                BtnCheckAllVacLive.Content = originalAllContent ?? "🛡 Проверить аккаунты";
                 BtnCheckAllVacLive.IsEnabled = true;
                 StatusLabel.Text = "Готов";
                 UpdateAccountsList();
@@ -1688,6 +1692,10 @@ namespace steamCenter
                 account.VacLiveIsVacLive = entry.IsVacLive;
                 account.VacLiveReason = entry.PenaltyReason;
                 account.VacLiveCheckedAtUtc = entry.CheckedAtUtc;
+                account.Cs2PremierRating = entry.PremierRating;
+                account.Cs2PremierWins = entry.PremierWins;
+                account.Cs2ProfileLevel = entry.ProfileLevel;
+                account.Cs2ProfileXp = entry.ProfileXp;
 
                 if (entry.HasPenalty && entry.CooldownUntilUtc.HasValue && entry.CooldownUntilUtc.Value > DateTimeOffset.UtcNow)
                 {
@@ -1720,6 +1728,10 @@ namespace steamCenter
             account.VacLiveReason = status.PenaltyReason;
             account.VacLiveUntilUtc = status.IsActivePenalty ? status.CooldownUntil : null;
             account.VacLiveCheckedAtUtc = DateTimeOffset.UtcNow;
+            account.Cs2PremierRating = status.PremierRating;
+            account.Cs2PremierWins = status.PremierWins;
+            account.Cs2ProfileLevel = status.ProfileLevel;
+            account.Cs2ProfileXp = status.ProfileXp;
             account.VacLiveSummary = status.FormatSummary();
             account.VacLiveTooltip = status.FormatTooltip();
             if (status.IsActivePenalty || string.IsNullOrWhiteSpace(account.BanTooltip))

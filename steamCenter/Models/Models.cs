@@ -46,6 +46,10 @@ namespace steamCenter
         private bool _vacLiveIsVacLive;
         private int _vacLiveReason;
         private DateTimeOffset? _vacLiveCheckedAtUtc;
+        private int _cs2PremierRating;
+        private int _cs2PremierWins;
+        private int _cs2ProfileLevel;
+        private int _cs2ProfileXp = -1;
         private bool _isConfigSource;
         private string _groupId = "";
         private string _groupName = "";
@@ -278,6 +282,140 @@ namespace steamCenter
         {
             get => _vacLiveCheckedAtUtc;
             set => SetField(ref _vacLiveCheckedAtUtc, value);
+        }
+
+        [JsonIgnore]
+        public int Cs2PremierRating
+        {
+            get => _cs2PremierRating;
+            set
+            {
+                if (SetField(ref _cs2PremierRating, value))
+                {
+                    OnPropertyChanged(nameof(HasCs2Stats));
+                    OnPropertyChanged(nameof(Cs2StatsBadgeText));
+                    OnPropertyChanged(nameof(Cs2StatsTooltip));
+                    OnPropertyChanged(nameof(Cs2PremierDisplayText));
+                }
+            }
+        }
+
+        [JsonIgnore]
+        public int Cs2PremierWins
+        {
+            get => _cs2PremierWins;
+            set
+            {
+                if (SetField(ref _cs2PremierWins, value))
+                {
+                    OnPropertyChanged(nameof(Cs2StatsTooltip));
+                    OnPropertyChanged(nameof(Cs2PremierDisplayText));
+                }
+            }
+        }
+
+        [JsonIgnore]
+        public int Cs2ProfileLevel
+        {
+            get => _cs2ProfileLevel;
+            set
+            {
+                if (SetField(ref _cs2ProfileLevel, value))
+                {
+                    OnPropertyChanged(nameof(HasCs2Stats));
+                    OnPropertyChanged(nameof(Cs2StatsBadgeText));
+                    OnPropertyChanged(nameof(Cs2StatsTooltip));
+                    OnPropertyChanged(nameof(Cs2RankTitle));
+                    OnPropertyChanged(nameof(HasCs2RankIcon));
+                    OnPropertyChanged(nameof(Cs2RankIconUri));
+                }
+            }
+        }
+
+        [JsonIgnore]
+        public int Cs2ProfileXp
+        {
+            get => _cs2ProfileXp;
+            set
+            {
+                if (SetField(ref _cs2ProfileXp, value))
+                {
+                    OnPropertyChanged(nameof(HasCs2Stats));
+                    OnPropertyChanged(nameof(Cs2StatsTooltip));
+                    OnPropertyChanged(nameof(Cs2XpCurrentText));
+                    OnPropertyChanged(nameof(Cs2XpRemainingText));
+                    OnPropertyChanged(nameof(Cs2XpBarValue));
+                }
+            }
+        }
+
+        [JsonIgnore]
+        public bool HasCs2Stats => _cs2ProfileLevel > 0 || _cs2PremierRating > 0 || _cs2ProfileXp >= 0;
+
+        [JsonIgnore]
+        public string Cs2RankTitle => _cs2ProfileLevel > 0
+            ? $"Ранг: {VacLiveCacheService.GetProfileRankName(_cs2ProfileLevel)}, {_cs2ProfileLevel}"
+            : "Ранг CS2: не проверен";
+
+        [JsonIgnore]
+        public string Cs2XpCurrentText => _cs2ProfileXp >= 0 ? $"{_cs2ProfileXp:N0} / 5 000" : "0 / 5 000";
+
+        [JsonIgnore]
+        public string Cs2XpRemainingText => _cs2ProfileXp >= 0 ? $"ещё {Math.Max(0, 5000 - _cs2ProfileXp):N0}" : "";
+
+        [JsonIgnore]
+        public int Cs2XpBarValue => Math.Clamp(_cs2ProfileXp, 0, 5000);
+
+        [JsonIgnore]
+        public string Cs2PremierDisplayText => _cs2PremierRating > 0
+            ? (_cs2PremierWins > 0 ? $"{_cs2PremierRating:N0} ({_cs2PremierWins} побед)" : $"{_cs2PremierRating:N0}")
+            : "---";
+
+        [JsonIgnore]
+        public bool HasBanDisplayText => !string.IsNullOrWhiteSpace(BanDisplayText);
+
+        [JsonIgnore]
+        public bool HasCs2RankIcon => _cs2ProfileLevel is >= 1 and <= 40;
+
+        [JsonIgnore]
+        public string? Cs2RankIconUri => HasCs2RankIcon
+            ? $"pack://application:,,,/Assets/Ranks/level_{_cs2ProfileLevel}.png"
+            : null;
+
+        [JsonIgnore]
+        public string Cs2StatsBadgeText
+        {
+            get
+            {
+                if (!HasCs2Stats) return "";
+                string rankPart = _cs2ProfileLevel > 0 ? $"{_cs2ProfileLevel} ранг" : "---";
+                string premierPart = _cs2PremierRating > 0 ? $"⚡ {_cs2PremierRating:N0}" : "⚡ ---";
+                return $"{rankPart} · {premierPart}";
+            }
+        }
+
+        [JsonIgnore]
+        public string Cs2StatsTooltip
+        {
+            get
+            {
+                if (!HasCs2Stats) return "";
+                var lines = new List<string>();
+                if (_cs2ProfileLevel > 0)
+                    lines.Add($"Ранг: {VacLiveCacheService.GetProfileRankName(_cs2ProfileLevel)}, {_cs2ProfileLevel}");
+                if (_cs2ProfileXp >= 0)
+                {
+                    int left = Math.Max(0, 5000 - _cs2ProfileXp);
+                    lines.Add($"Опыт: {_cs2ProfileXp:N0} / 5 000 (ещё {left:N0})");
+                }
+                if (_cs2PremierRating > 0)
+                    lines.Add(_cs2PremierWins > 0
+                        ? $"Premier рейтинг: {_cs2PremierRating:N0} (побед: {_cs2PremierWins})"
+                        : $"Premier рейтинг: {_cs2PremierRating:N0}");
+                else
+                    lines.Add("Premier рейтинг: --- (не откалиброван)");
+                return string.Join("\n", lines);
+            }
         }
 
         public void RefreshVacLiveDisplay()

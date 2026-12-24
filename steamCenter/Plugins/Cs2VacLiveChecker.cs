@@ -16,6 +16,12 @@ namespace steamCenter.Plugins
         public int PenaltyReason { get; init; }
         public long PenaltySeconds { get; init; }
         public DateTimeOffset? CooldownUntil { get; init; }
+        public int PremierRating { get; init; }
+        public int PremierWins { get; init; }
+        public int ProfileLevel { get; init; }
+        public int ProfileXp { get; init; } = -1;
+
+        public bool HasCs2Stats => ProfileLevel > 0 || PremierRating > 0 || ProfileXp >= 0;
 
         public bool IsActivePenalty =>
             HasPenalty && CooldownUntil.HasValue && CooldownUntil.Value > DateTimeOffset.UtcNow;
@@ -55,6 +61,7 @@ namespace steamCenter.Plugins
         private const uint MsgGcClientHello = 4006;
         private const uint MsgGcClientWelcome = 4004;
         private const uint MsgClientRequestPlayersProfile = 9127;
+        private const uint MsgClientRequestPlayersProfileResponse = 9128;
         private const uint MsgPlayersProfile = 9194;
         private const uint MsgMatchmakingGc2ClientHello = 9103;
 
@@ -375,6 +382,7 @@ namespace steamCenter.Plugins
             var sw = Stopwatch.StartNew();
             var lastResendMs = 0L;
             bool welcomeReceived = false;
+            VacLiveStatus? welcomeStatus = null;
             var recvBuffer = Marshal.AllocHGlobal(65536);
 
             try
@@ -398,25 +406,37 @@ namespace steamCenter.Plugins
                             if (msgId == MsgGcClientWelcome)
                             {
                                 welcomeReceived = true;
-                                if (TryParseClientWelcomeForPenalty(payload, accountId32, out var welcomeStatus))
-                                    return welcomeStatus;
+                                if (TryParseClientWelcome(payload, accountId32, out var ws))
+                                    welcomeStatus = ws;
 
                                 SendGcPacket(sendMessage, gc, MsgPlayersProfile | ProtobufFlag, cooldownReqPacket);
                                 SendGcPacket(sendMessage, gc, MsgClientRequestPlayersProfile | ProtobufFlag, profileReqPacket);
                             }
+                            else if (msgId == MsgClientRequestPlayersProfileResponse)
+                            {
+                                if (TryParsePlayersProfile9128(payload, accountId32, out var prof9128))
+                                {
+                                    var merged = MergeStatuses(welcomeStatus, prof9128);
+                                    if (merged.HasCs2Stats || merged.HasPenalty)
+                                        return merged;
+                                }
+                            }
                             else if (msgId == MsgPlayersProfile)
                             {
                                 if (TryParsePlayersProfile(payload, accountId32, out var parsed))
-                                    return parsed;
+                                    return MergeStatuses(welcomeStatus, parsed);
                             }
                             else if (msgId == MsgMatchmakingGc2ClientHello)
                             {
-                                if (TryParseMatchmakingHello(payload, accountId32, out var mmParsed) && mmParsed.HasPenalty)
-                                    return mmParsed;
+                                if (TryParseMatchmakingHello(payload, accountId32, out var mmParsed))
+                                    welcomeStatus = MergeStatuses(welcomeStatus, mmParsed);
                             }
                         }
                         continue;
                     }
+
+                    if (welcomeStatus != null && sw.ElapsedMilliseconds > 2500)
+                        return welcomeStatus;
 
                     if (!welcomeReceived && sw.ElapsedMilliseconds - lastResendMs > 2500)
                     {
@@ -428,6 +448,9 @@ namespace steamCenter.Plugins
 
                     Thread.Sleep(50);
                 }
+
+                if (welcomeStatus != null)
+                    return welcomeStatus;
 
                 return new VacLiveStatus
                 {
@@ -601,7 +624,27 @@ namespace steamCenter.Plugins
             return true;
         }
 
-        private static bool TryParseClientWelcomeForPenalty(ReadOnlySpan<byte> buf, uint targetAccountId32, out VacLiveStatus status)
+        private static VacLiveStatus MergeStatuses(VacLiveStatus? primary, VacLiveStatus? secondary)
+        {
+            if (primary == null) return secondary!;
+            if (secondary == null) return primary;
+
+            return primary with
+            {
+                Success = primary.Success || secondary.Success,
+                HasPenalty = primary.HasPenalty || secondary.HasPenalty,
+                IsVacLive = primary.IsVacLive || secondary.IsVacLive,
+                PenaltyReason = primary.PenaltyReason != 0 ? primary.PenaltyReason : secondary.PenaltyReason,
+                PenaltySeconds = primary.PenaltySeconds > 0 ? primary.PenaltySeconds : secondary.PenaltySeconds,
+                CooldownUntil = primary.CooldownUntil ?? secondary.CooldownUntil,
+                PremierRating = primary.PremierRating > 0 ? primary.PremierRating : secondary.PremierRating,
+                PremierWins = primary.PremierWins > 0 ? primary.PremierWins : secondary.PremierWins,
+                ProfileLevel = primary.ProfileLevel > 0 ? primary.ProfileLevel : secondary.ProfileLevel,
+                ProfileXp = primary.ProfileXp >= 0 ? primary.ProfileXp : secondary.ProfileXp
+            };
+        }
+
+        private static bool TryParseClientWelcome(ReadOnlySpan<byte> buf, uint targetAccountId32, out VacLiveStatus status)
         {
             status = default!;
             int pos = 0;
@@ -625,6 +668,29 @@ namespace steamCenter.Plugins
             return false;
         }
 
+        private static bool TryParsePlayersProfile9128(ReadOnlySpan<byte> buf, uint targetAccountId32, out VacLiveStatus status)
+        {
+            status = default!;
+            int pos = 0;
+            while (TryReadTag(buf, ref pos, out int field, out int wireType))
+            {
+                if (field == 2 && wireType == 2)
+                {
+                    var sub = ReadBytes(buf, ref pos);
+                    if (TryParseMatchmakingHello(sub, targetAccountId32, out var entry))
+                    {
+                        status = entry;
+                        return true;
+                    }
+                }
+                else
+                {
+                    SkipField(buf, ref pos, wireType);
+                }
+            }
+            return false;
+        }
+
         private static bool TryParseMatchmakingHello(ReadOnlySpan<byte> payload, uint targetAccountId32, out VacLiveStatus status)
         {
             status = new VacLiveStatus { Success = true, AccountId32 = targetAccountId32 };
@@ -633,6 +699,10 @@ namespace steamCenter.Plugins
             long penaltySeconds = 0;
             int penaltyReason = 0;
             int vacBanned = 0;
+            int premierRating = 0;
+            int premierWins = 0;
+            int profileLevel = 0;
+            int profileXp = -1;
 
             while (TryReadTag(payload, ref pos, out int field, out int wireType))
             {
@@ -640,6 +710,9 @@ namespace steamCenter.Plugins
                 {
                     case 1 when wireType == 0:
                         accountId = (uint)ReadVarint(payload, ref pos);
+                        break;
+                    case 3 when wireType == 2:
+                        ParsePlayerRanking(ReadBytes(payload, ref pos), ref premierRating, ref premierWins);
                         break;
                     case 4 when wireType == 0:
                         penaltySeconds = (long)ReadVarint(payload, ref pos);
@@ -650,6 +723,16 @@ namespace steamCenter.Plugins
                     case 6 when wireType == 0:
                         vacBanned = (int)ReadVarint(payload, ref pos);
                         break;
+                    case 17 when wireType == 0:
+                        profileLevel = Math.Clamp((int)ReadVarint(payload, ref pos), 0, 40);
+                        break;
+                    case 18 when wireType == 0:
+                        long rawXp = (long)ReadVarint(payload, ref pos);
+                        if (rawXp >= 327_680_000)
+                            profileXp = Math.Clamp((int)(rawXp - 327_680_000), 0, 5000);
+                        else if (rawXp >= 0 && rawXp <= 5000)
+                            profileXp = (int)rawXp;
+                        break;
                     default:
                         SkipField(payload, ref pos, wireType);
                         break;
@@ -659,25 +742,67 @@ namespace steamCenter.Plugins
             if (accountId == 0 || (targetAccountId32 != 0 && accountId != targetAccountId32))
                 return false;
 
-            if (penaltySeconds <= 0 && vacBanned == 0)
-                return true;
+            bool hasPenalty = penaltySeconds > 0 || vacBanned != 0;
+            DateTimeOffset? until = null;
+            bool isVacLive = false;
 
-            var until = penaltySeconds > 0
-                ? DateTimeOffset.UtcNow.AddSeconds(penaltySeconds)
-                : DateTimeOffset.UtcNow.AddYears(10);
+            if (hasPenalty)
+            {
+                until = penaltySeconds > 0
+                    ? DateTimeOffset.UtcNow.AddSeconds(penaltySeconds)
+                    : DateTimeOffset.UtcNow.AddYears(10);
+                isVacLive = vacBanned != 0 || penaltyReason is 10 or 14 or 20 or 21 or 22 or 23 || penaltySeconds >= 86400 * 14;
+            }
 
-            bool isVacLive = vacBanned != 0 || penaltyReason is 10 or 14 or 20 or 21 or 22 or 23 || penaltySeconds >= 86400 * 14;
             status = new VacLiveStatus
             {
                 Success = true,
                 AccountId32 = accountId,
-                HasPenalty = true,
+                HasPenalty = hasPenalty,
                 IsVacLive = isVacLive,
                 PenaltyReason = penaltyReason,
                 PenaltySeconds = penaltySeconds,
-                CooldownUntil = until
+                CooldownUntil = until,
+                PremierRating = premierRating,
+                PremierWins = premierWins,
+                ProfileLevel = profileLevel,
+                ProfileXp = profileXp
             };
             return true;
+        }
+
+        private static void ParsePlayerRanking(ReadOnlySpan<byte> sub, ref int premierRating, ref int premierWins)
+        {
+            int pos = 0;
+            int rankId = 0;
+            int wins = 0;
+            int rankTypeId = 0;
+
+            while (TryReadTag(sub, ref pos, out int field, out int wireType))
+            {
+                switch (field)
+                {
+                    case 2 when wireType == 0:
+                        rankId = (int)ReadVarint(sub, ref pos);
+                        break;
+                    case 3 when wireType == 0:
+                        wins = (int)ReadVarint(sub, ref pos);
+                        break;
+                    case 6 when wireType == 0:
+                        rankTypeId = (int)ReadVarint(sub, ref pos);
+                        break;
+                    default:
+                        SkipField(sub, ref pos, wireType);
+                        break;
+                }
+            }
+
+            // rank_type_id == 11 — Premier режим CS2 (или rankId > 100, т.к. обычные звания 1..18)
+            if ((rankTypeId == 11 || rankId > 100) && rankId > 0)
+            {
+                premierRating = rankId;
+                premierWins = wins;
+            }
         }
 
         private static bool TryReadTag(ReadOnlySpan<byte> buf, ref int pos, out int field, out int wireType)
