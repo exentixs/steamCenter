@@ -21,7 +21,7 @@
 		<Copyright>Copyright © 2026 exentixs</Copyright>
 		<Description>Менеджер аккаунтов Steam с проверкой VAC Live | https://github.com/exentixs/steamCenter</Description>
 		<RepositoryUrl>https://github.com/exentixs/steamCenter</RepositoryUrl>
-		<Version>1.2.0.0</Version>
+		<Version>1.2.1.0</Version>
 	</PropertyGroup>
 
 	<ItemGroup>

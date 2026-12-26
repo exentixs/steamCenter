@@ -48,6 +48,16 @@ namespace steamCenter.Plugins
                     _entries = loaded != null
                         ? new Dictionary<string, VacLiveCacheEntry>(loaded, StringComparer.Ordinal)
                         : new Dictionary<string, VacLiveCacheEntry>(StringComparer.Ordinal);
+
+                    // Сбрасываем ошибочно сохранённые нереалистичные рейтинги (> 100 000) из старой версии парсера
+                    foreach (var entry in _entries.Values)
+                    {
+                        if (entry.PremierRating > 100_000)
+                        {
+                            entry.PremierRating = 0;
+                            entry.PremierWins = 0;
+                        }
+                    }
                 }
                 catch
                 {

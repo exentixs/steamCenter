@@ -382,7 +382,10 @@ namespace steamCenter.Plugins
             var sw = Stopwatch.StartNew();
             var lastResendMs = 0L;
             bool welcomeReceived = false;
+            long welcomeAtMs = 0;
             VacLiveStatus? welcomeStatus = null;
+            VacLiveStatus? prof9128Status = null;
+            VacLiveStatus? prof9194Status = null;
             var recvBuffer = Marshal.AllocHGlobal(65536);
 
             try
@@ -406,6 +409,7 @@ namespace steamCenter.Plugins
                             if (msgId == MsgGcClientWelcome)
                             {
                                 welcomeReceived = true;
+                                welcomeAtMs = sw.ElapsedMilliseconds;
                                 if (TryParseClientWelcome(payload, accountId32, out var ws))
                                     welcomeStatus = ws;
 
@@ -414,29 +418,37 @@ namespace steamCenter.Plugins
                             }
                             else if (msgId == MsgClientRequestPlayersProfileResponse)
                             {
-                                if (TryParsePlayersProfile9128(payload, accountId32, out var prof9128))
-                                {
-                                    var merged = MergeStatuses(welcomeStatus, prof9128);
-                                    if (merged.HasCs2Stats || merged.HasPenalty)
-                                        return merged;
-                                }
+                                if (TryParsePlayersProfile9128(payload, accountId32, out var p9128))
+                                    prof9128Status = MergeStatuses(prof9128Status, p9128);
                             }
                             else if (msgId == MsgPlayersProfile)
                             {
-                                if (TryParsePlayersProfile(payload, accountId32, out var parsed))
-                                    return MergeStatuses(welcomeStatus, parsed);
+                                if (TryParsePlayersProfile(payload, accountId32, out var p9194))
+                                    prof9194Status = MergeStatuses(prof9194Status, p9194);
                             }
                             else if (msgId == MsgMatchmakingGc2ClientHello)
                             {
                                 if (TryParseMatchmakingHello(payload, accountId32, out var mmParsed))
                                     welcomeStatus = MergeStatuses(welcomeStatus, mmParsed);
                             }
+
+                            if (welcomeReceived && prof9128Status != null && (welcomeStatus != null || prof9194Status != null))
+                            {
+                                var done = MergeStatuses(welcomeStatus, MergeStatuses(prof9194Status, prof9128Status));
+                                if (done != null && (done.HasPenalty || sw.ElapsedMilliseconds - welcomeAtMs > 800))
+                                    return done;
+                            }
                         }
                         continue;
                     }
 
-                    if (welcomeStatus != null && sw.ElapsedMilliseconds > 2500)
-                        return welcomeStatus;
+                    // Ждём 4004 (ClientWelcome) обязательно, т.к. именно в нём приходит VAC Live
+                    if (welcomeReceived && sw.ElapsedMilliseconds - welcomeAtMs > 1500)
+                    {
+                        var combined = MergeStatuses(welcomeStatus, MergeStatuses(prof9194Status, prof9128Status));
+                        if (combined != null)
+                            return combined;
+                    }
 
                     if (!welcomeReceived && sw.ElapsedMilliseconds - lastResendMs > 2500)
                     {
@@ -449,8 +461,9 @@ namespace steamCenter.Plugins
                     Thread.Sleep(50);
                 }
 
-                if (welcomeStatus != null)
-                    return welcomeStatus;
+                var fallback = MergeStatuses(welcomeStatus, MergeStatuses(prof9194Status, prof9128Status));
+                if (fallback != null)
+                    return fallback;
 
                 return new VacLiveStatus
                 {
@@ -624,9 +637,9 @@ namespace steamCenter.Plugins
             return true;
         }
 
-        private static VacLiveStatus MergeStatuses(VacLiveStatus? primary, VacLiveStatus? secondary)
+        private static VacLiveStatus? MergeStatuses(VacLiveStatus? primary, VacLiveStatus? secondary)
         {
-            if (primary == null) return secondary!;
+            if (primary == null) return secondary;
             if (secondary == null) return primary;
 
             return primary with
@@ -712,6 +725,7 @@ namespace steamCenter.Plugins
                         accountId = (uint)ReadVarint(payload, ref pos);
                         break;
                     case 3 when wireType == 2:
+                    case 20 when wireType == 2:
                         ParsePlayerRanking(ReadBytes(payload, ref pos), ref premierRating, ref premierWins);
                         break;
                     case 4 when wireType == 0:
@@ -797,8 +811,8 @@ namespace steamCenter.Plugins
                 }
             }
 
-            // rank_type_id == 11 — Premier режим CS2 (или rankId > 100, т.к. обычные звания 1..18)
-            if ((rankTypeId == 11 || rankId > 100) && rankId > 0)
+            // rank_type_id == 11 — Premier режим CS2 (реальный рейтинг 1..100000, отсекает мусорные/служебные значения)
+            if (rankTypeId == 11 && rankId > 0 && rankId <= 100_000)
             {
                 premierRating = rankId;
                 premierWins = wins;
